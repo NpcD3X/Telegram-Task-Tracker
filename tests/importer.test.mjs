@@ -1,0 +1,242 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { makeWorld, JUNE } from './helpers/world.mjs';
+import { CHAT, prepareSupergroup } from './helpers/updates.mjs';
+import {
+  exportChatId,
+  exportMessageToBot,
+  flattenExportText,
+  importTelegramExport,
+} from '../tools/import-telegram-export.mjs';
+import { parseOldScoreLine, verifyOldScores } from '../tools/verify-old-scores.mjs';
+import { getMemberScore } from '../src/scoring.js';
+import { readSettings } from '../src/settings.js';
+
+const UNIX = (day, time = '00:00:00') => String(Math.floor(Date.parse(`${day}T${time}Z`) / 1000));
+
+function syntheticExport() {
+  return {
+    id: 1000000001,
+    type: 'supergroup',
+    name: 'Synthetic chat',
+    messages: [
+      {
+        id: 1,
+        type: 'message',
+        date: '2026-06-01T09:00:00',
+        date_unixtime: UNIX('2026-06-01', '09:00:00'),
+        from: 'Synthetic setter',
+        from_id: 'user900',
+        forum_topic_id: 101,
+        text: [{ type: 'link', text: 'https://x.com/setter/status/1' }],
+      },
+      {
+        id: 2,
+        type: 'message',
+        date: '2026-06-02T09:00:00',
+        date_unixtime: UNIX('2026-06-02', '09:00:00'),
+        from_id: 'user900',
+        forum_topic_id: 101,
+        text: 'chat task https://t.me/setter/2',
+      },
+      {
+        id: 3,
+        type: 'message',
+        date: '2026-06-03T09:00:00',
+        date_unixtime: UNIX('2026-06-03', '09:00:00'),
+        from_id: 'user900',
+        forum_topic_id: 999,
+        text: 'https://x.com/setter/status/3',
+      },
+      {
+        id: 4,
+        type: 'message',
+        date: '2026-06-03T10:00:00',
+        date_unixtime: UNIX('2026-06-03', '10:00:00'),
+        from_id: 'user1001',
+        forum_topic_id: 101,
+        text: 'https://x.com/user_a/status/4',
+      },
+      {
+        id: 5,
+        type: 'message',
+        date: '2026-06-04T09:00:00',
+        date_unixtime: UNIX('2026-06-04', '09:00:00'),
+        from_id: 'user900',
+        forum_topic_id: 101,
+        text: ['see ', { type: 'text_link', text: 'click', href: 'https://x.com/setter/status/9' }],
+      },
+      {
+        id: 6,
+        type: 'message',
+        date: '2026-06-05T09:00:00',
+        date_unixtime: UNIX('2026-06-05', '09:00:00'),
+        from_id: 'user900',
+        forum_topic_id: 101,
+        media_type: 'photo',
+        text: 'photo task https://t.me/c/1/6',
+      },
+      {
+        id: 10,
+        type: 'message',
+        date: '2026-06-01T11:00:00',
+        date_unixtime: UNIX('2026-06-01', '11:00:00'),
+        from_id: 'user1001',
+        forum_topic_id: 101,
+        reply_to_message_id: 1,
+        text: 'https://x.com/user_a/status/500',
+      },
+      {
+        id: 11,
+        type: 'message',
+        date: '2026-06-01T11:05:00',
+        date_unixtime: UNIX('2026-06-01', '11:05:00'),
+        from_id: 'user1001',
+        forum_topic_id: 101,
+        reply_to_message_id: 10,
+        text: 'https://x.com/user_a/status/501',
+      },
+      {
+        id: 12,
+        type: 'message',
+        date: '2026-06-06T11:00:00',
+        date_unixtime: UNIX('2026-06-06', '11:00:00'),
+        from_id: 'user1002',
+        forum_topic_id: 101,
+        reply_to_message_id: 999,
+        text: 'https://x.com/user_b/status/502',
+      },
+    ],
+  };
+}
+
+test('export helpers flatten hidden links and convert ids and dates', () => {
+  assert.equal(exportChatId({ id: 1000000001, type: 'supergroup' }), CHAT);
+  assert.equal(exportChatId({ id: -1001000000001, type: 'supergroup' }), CHAT);
+  const flat = flattenExportText(['a ', { type: 'link', text: 'https://x.com/a/status/1' }]);
+  assert.equal(flat.text, 'a https://x.com/a/status/1');
+  assert.equal(flat.entities[0].type, 'url');
+  assert.equal(flat.entities[0].offset, 2);
+  const hidden = exportMessageToBot({
+    text: ['look ', { type: 'text_link', text: 'here', href: 'https://x.com/a/status/9' }],
+  });
+  assert.match(hidden.text, /look here/);
+  assert.equal(hidden.entities[0].type, 'text_link');
+  assert.equal(hidden.entities[0].url, 'https://x.com/a/status/9');
+});
+
+test('importing a synthetic Telegram Desktop export creates the same stored data', async () => {
+  const world = await makeWorld({
+    members: [
+      { username: 'user_a', userId: 1001, joinDay: '2026-06-01' },
+      { username: 'user_b', userId: 1002, joinDay: '2026-06-01' },
+    ],
+  });
+  try {
+    await prepareSupergroup(world);
+    const summary = await importTelegramExport(world.adapter, syntheticExport(), {
+      now: Date.parse('2026-06-10T00:00:00Z') / 1000,
+    });
+    assert.equal(summary.tasks, 4);
+    assert.equal(summary.replies, 1);
+    assert.equal(summary.orphans, 1);
+    const tasks = await world.adapter.all('SELECT message_id, type FROM tasks ORDER BY message_id');
+    assert.deepEqual(tasks.map((row) => [row.message_id, row.type]), [
+      [1, 'X'], [2, 'CHAT'], [5, 'X'], [6, 'CHAT'],
+    ]);
+    const replies = await world.adapter.all('SELECT message_id, reply_to_message_id FROM replies ORDER BY message_id');
+    assert.deepEqual(replies.map((row) => [row.message_id, row.reply_to_message_id]), [[10, 1], [12, 999]]);
+    const score = await getMemberScore(world.adapter, {
+      memberId: world.memberId('user_a'), ...JUNE, settings: await readSettings(world.adapter),
+    });
+    assert.equal(score.eligible, 4);
+    assert.equal(score.counted, 1);
+    assert.equal(score.x_eligible, 2);
+    assert.equal(score.x_counted, 1);
+  } finally {
+    world.close();
+  }
+});
+
+test('import options set mappings, setters and the chat id; a second import is idempotent', async () => {
+  const world = await makeWorld({ members: [] });
+  try {
+    const data = {
+      id: 1000000002,
+      type: 'supergroup',
+      messages: [{
+        id: 1,
+        type: 'message',
+        date_unixtime: UNIX('2026-06-01'),
+        from_id: 'user901',
+        forum_topic_id: 202,
+        text: 'https://x.com/setter/status/1',
+      }],
+    };
+    const summary = await importTelegramExport(world.adapter, data, {
+      maps: [{ topicId: 202, armyName: 'Persian' }],
+      setterIds: [901],
+      now: UNIX('2026-06-02'),
+    });
+    assert.equal(summary.chatId, -1001000000002);
+    assert.equal(summary.tasks, 1);
+    const again = await importTelegramExport(world.adapter, data, {
+      maps: [{ topicId: 202, armyName: 'Persian' }],
+      setterIds: [901],
+      now: UNIX('2026-06-03'),
+    });
+    assert.equal(again.tasks, 1);
+    assert.equal((await world.adapter.get('SELECT COUNT(*) AS count FROM tasks')).count, 1);
+    assert.equal((await world.adapter.get("SELECT value FROM settings WHERE key = 'supergroup_chat_id'")).value, '-1001000000002');
+  } finally {
+    world.close();
+  }
+});
+
+test('the verifier parses old lines and reports member and task differences', async () => {
+  const world = await makeWorld({
+    members: [
+      { username: 'user_a', userId: 1001, joinDay: '2026-06-01' },
+      { username: 'user_b', userId: 1002, joinDay: '2026-06-01' },
+    ],
+  });
+  try {
+    await prepareSupergroup(world);
+    await importTelegramExport(world.adapter, syntheticExport(), {
+      now: Date.parse('2026-06-10T00:00:00Z') / 1000,
+    });
+    const settings = await readSettings(world.adapter);
+    const member = await world.adapter.get("SELECT id FROM members WHERE username = 'user_a'");
+    const good = await verifyOldScores(world.adapter, '@user_a 1 0 4 25.0%', {
+      armyId: 1, ...JUNE, settings, rangeLabel: '2026-06',
+    });
+    assert.equal(good.differences.length, 0);
+    assert.match(good.lines.join('\n'), /OK @user_a/);
+
+    const bad = await verifyOldScores(world.adapter, 'user_a 2 3 4 50.0%', {
+      armyId: 1, ...JUNE, settings, rangeLabel: '2026-06',
+    });
+    assert.equal(bad.differences.length, 1);
+    assert.match(bad.differences[0], /counted 1 vs old 2/);
+    assert.match(bad.differences[0], /bonus 3/);
+    assert.match(bad.lines.join('\n'), /task 2026-06-01 X/);
+    assert.match(bad.lines.join('\n'), /missed/);
+
+    const missing = await verifyOldScores(world.adapter, '@nobody 1 0 1 100.0%', {
+      armyId: 1, ...JUNE, settings, rangeLabel: '2026-06',
+    });
+    assert.equal(missing.missing.length, 1);
+    assert.match(missing.differences[0], /missing local member/);
+  } finally {
+    world.close();
+  }
+});
+
+test('old score lines parse the documented shape and ignore junk', () => {
+  assert.deepEqual(parseOldScoreLine('@user_a 38 0 41 92.7%'), {
+    name: '@user_a', score: 38, bonus: 0, eligible: 41, percent: 92.7, raw: '@user_a 38 0 41 92.7%',
+  });
+  assert.equal(parseOldScoreLine(''), null);
+  assert.equal(parseOldScoreLine('# comment'), null);
+  assert.equal(parseOldScoreLine('not a score line'), null);
+});
