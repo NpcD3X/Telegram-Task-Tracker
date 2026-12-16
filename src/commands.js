@@ -240,7 +240,7 @@ async function memberHome(db, message, { settings, now }) {
       );
     }
     if (outstanding.length > 20) {
-      lines.push(`… and ${outstanding.length - 20} more. Use /score with a shorter range.`);
+      lines.push(`… and ${outstanding.length - 20} more. Use /outstanding ${escapeHtml(range.label)} 2.`);
     }
   }
   lines.push('Use /score 2026-06 or /score 2026-06-01..2026-06-30 for a month or range.');
@@ -281,7 +281,9 @@ async function memberScoreRange(db, message, rangeText, { settings, now }) {
     for (const row of outstanding.slice(0, 20)) {
       lines.push(`• ${escapeHtml(row.posted_day)} — ${taskAnchor(row.chat_id, row.message_id, row.topic_id)}`);
     }
-    if (outstanding.length > 20) lines.push(`… and ${outstanding.length - 20} more.`);
+    if (outstanding.length > 20) {
+      lines.push(`… and ${outstanding.length - 20} more. Use /outstanding ${escapeHtml(range.label)} 2.`);
+    }
   } else {
     lines.push('No outstanding tasks in this range.');
   }
@@ -290,6 +292,44 @@ async function memberScoreRange(db, message, rangeText, { settings, now }) {
     text: lines.join('\n'),
     dedupeKey: `cmd:${message.chat.id}:${message.message_id}:score`,
     now,
+  });
+}
+
+async function memberOutstanding(db, message, args, { settings, now }) {
+  const member = await findMemberByUserId(db, message.from.id);
+  if (!member) {
+    await send(db, {
+      chatId: message.chat.id,
+      text: 'You are not linked to a member yet. Send /myid for your id.',
+      dedupeKey: `cmd:${message.chat.id}:${message.message_id}:outstanding-unlinked`,
+      now,
+    });
+    return;
+  }
+  const range = parseRange(args[0] || 'this month', now);
+  const page = Math.max(1, Number(args[1] ?? 1) || 1);
+  if (!range) {
+    await send(db, {
+      chatId: message.chat.id, text: 'Use /outstanding [range] [page].',
+      dedupeKey: `cmd:${message.chat.id}:${message.message_id}:outstanding-bad`, now,
+    });
+    return;
+  }
+  const rows = (await getMemberAudit(db, {
+    memberId: member.id, startDay: range.startDay, endDayExclusive: range.endDayExclusive, settings,
+  })).filter((row) => !row.is_counted);
+  const size = 10;
+  const totalPages = Math.max(1, Math.ceil(rows.length / size));
+  const lines = [`<b>Outstanding — ${escapeHtml(range.label)}</b>`, `Page ${page}/${totalPages}`];
+  if (rows.length === 0) lines.push('No outstanding tasks.');
+  for (const row of rows.slice((page - 1) * size, page * size)) {
+    lines.push(
+      `• ${escapeHtml(row.posted_day)} ${escapeHtml(row.type)} — ${taskAnchor(row.chat_id, row.message_id, row.topic_id)} — ${escapeHtml(row.flag_reason)}`,
+    );
+  }
+  await send(db, {
+    chatId: message.chat.id, text: lines.join('\n'),
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:outstanding:${page}`, now,
   });
 }
 
@@ -1192,7 +1232,7 @@ export async function handlePrivateCommand(db, message, ctx) {
   const parsed = commandOf(message.text);
   if (!parsed) return false;
   const admin = isAdmin(from.id, ctx.adminIds);
-  const memberCommands = new Set(['start', 'score', 'month', 'myid', 'help']);
+  const memberCommands = new Set(['start', 'score', 'month', 'myid', 'help', 'outstanding']);
   const adminCommands = new Set([
     'admin', 'members', 'unlinked', 'member', 'addmember', 'remove', 'restore',
     'relink', 'editmember', 'erase', 'missed', 'audit', 'tasks', 'void', 'undo',
@@ -1211,6 +1251,10 @@ export async function handlePrivateCommand(db, message, ctx) {
       dedupeKey: `cmd:${message.chat.id}:${message.message_id}:myid`,
       now: ctx.now,
     });
+    return true;
+  }
+  if (parsed.command === 'outstanding') {
+    await memberOutstanding(db, message, parsed.args, ctx);
     return true;
   }
   if (parsed.command === 'score') {
@@ -1233,7 +1277,7 @@ export async function handlePrivateCommand(db, message, ctx) {
     } else {
       await send(db, {
         chatId: message.chat.id,
-        text: 'Commands: /start, /score [range], /myid.',
+        text: 'Commands: /start, /score [range], /outstanding [range] [page], /myid.',
         dedupeKey: `cmd:${message.chat.id}:${message.message_id}:mhelp`,
         now: ctx.now,
       });
