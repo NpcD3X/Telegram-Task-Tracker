@@ -466,6 +466,29 @@ test('voiding the earlier use edits the old notice to counted', async () => {
   }
 });
 
+test('a retry after a partial write still sends the missing receipt, once', async () => {
+  const world = await makeWorld({ members: [] });
+  try {
+    await prepareSupergroup(world);
+    const update = messageUpdate({
+      messageId: 505, fromId: SETTER_ID, text: 'https://x.com/setter/status/1',
+    });
+    // Simulate a task row written before the receipt failed.
+    await world.adapter.run(
+      `INSERT INTO tasks (chat_id, message_id, topic_id, army_id, setter_id, posted_at, posted_day, type, created_at)
+       VALUES (?, 505, 101, 1, ?, ?, '2026-06-01', 'X', ?)`,
+      [CHAT, SETTER_ID, telegramDate('2026-06-01', '10:00:00'), telegramDate('2026-06-01')],
+    );
+    await deliver(world, update);
+    const receipts = await world.adapter.all("SELECT * FROM outbox WHERE dedupe_key LIKE 'setter-receipt:%'");
+    assert.equal(receipts.length, 1);
+    await deliver(world, update);
+    assert.equal((await world.adapter.all("SELECT * FROM outbox WHERE dedupe_key LIKE 'setter-receipt:%'")).length, 1);
+  } finally {
+    world.close();
+  }
+});
+
 test('replaying the same task update is idempotent and sends one receipt', async () => {
   const world = await makeWorld({ members: [] });
   try {

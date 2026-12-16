@@ -103,21 +103,21 @@ async function handleTaskMessage(db, {
     now,
   });
 
-  if (result.inserted) {
-    const army = await db.get('SELECT name FROM armies WHERE id = ?', [armyId]);
-    await recordSetterReceipt(db, {
-      task: {
-        chatId: message.chat.id,
-        messageId: message.message_id,
-        type: result.type,
-        postedAt: message.date,
-      },
-      armyName: army?.name ?? 'unknown',
-      links,
-      setterId: from.id,
-      now,
-    });
-  }
+  // Enqueue on every handling, not only on insert: a retry after a partial write
+  // still needs the receipt, and the outbox dedupe key prevents duplicates.
+  const army = await db.get('SELECT name FROM armies WHERE id = ?', [armyId]);
+  await recordSetterReceipt(db, {
+    task: {
+      chatId: message.chat.id,
+      messageId: message.message_id,
+      type: result.type,
+      postedAt: message.date,
+    },
+    armyName: army?.name ?? 'unknown',
+    links,
+    setterId: from.id,
+    now,
+  });
 
   if (edited) {
     await appendAudit(db, {
