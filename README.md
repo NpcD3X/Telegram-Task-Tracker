@@ -1,7 +1,7 @@
 # Telegram Task Tracker
 
-A small Telegram bot that tracks ambassador tasks in a forum supergroup, one topic
-per Army, and shows each member their completion rate and outstanding tasks.
+A small Telegram bot that tracks tasks in a supergroup, one topic
+per region, and shows each member their completion rate and outstanding tasks.
 
 > **Project status:** under construction. The rules the bot must follow are in
 > [docs/SPEC.md](docs/SPEC.md). Setup and operating instructions will be added
@@ -9,8 +9,7 @@ per Army, and shows each member their completion rate and outstanding tasks.
 
 ## About this project
 
-This is a personal project, built and run by one person for their own ambassador
-community. It runs on Cloudflare Workers with a D1 database on the free plan, which
+This is a personal project, built and run by one person for their own community. It runs on Cloudflare Workers with a D1 database on the free plan, which
 is the only setup that is built and tested. It is shared as-is under the MIT
 licence: fork it, change it, host it however you like, or take parts of it. It is
 not an official product of any company or project, there is no support or roadmap,
