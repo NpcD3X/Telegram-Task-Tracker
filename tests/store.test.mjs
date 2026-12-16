@@ -147,6 +147,13 @@ test('purge removes orphan replies older than 30 days and old failed updates', a
     assert.deepEqual(rows.map((row) => row.message_id), [31]);
     const failed = await world.adapter.get('SELECT COUNT(*) AS count FROM failed_updates');
     assert.equal(failed.count, 0);
+    await world.adapter.run(
+      `INSERT INTO outbox (method, params_json, dedupe_key, send_after, sent_at, created_at)
+       VALUES ('sendMessage', '{}', 'old-sent', 0, ?, 0)`,
+      [ts('2026-04-01')],
+    );
+    await purgeOldData(world.adapter, { now: ts('2026-06-15') });
+    assert.equal((await world.adapter.get('SELECT COUNT(*) AS count FROM outbox')).count, 0);
   } finally {
     world.close();
   }

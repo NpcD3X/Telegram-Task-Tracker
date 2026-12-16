@@ -223,5 +223,9 @@ export async function purgeOldData(db, { now, orphanDays = 30, failedDays = 14 }
     'DELETE FROM failed_updates WHERE received_at < ?',
     [failedCutoff],
   );
-  return { orphans: orphans.length, failed: failed.changes };
+  const sent = await db.run(
+    'DELETE FROM outbox WHERE sent_at IS NOT NULL AND sent_at < ?',
+    [now - 7 * 86400],
+  );
+  return { orphans: orphans.length, failed: failed.changes, sentOutbox: sent.changes };
 }
