@@ -379,8 +379,9 @@ or the bot token.
 `/erase @user confirm` permanently deletes the member row, memberships, that
 member's replies, reply links, notices, manual completions, queued DMs to that id and
 failed updates that name that id. The audit entry keeps only the internal member id,
-which no longer exists. Removing from tracking is different: it keeps history and
-only closes the membership row.
+which no longer exists. If the same id is also a setter, remove it separately with
+`/setters remove`; task rows keep the setter id for provenance. Removing from
+tracking is different: it keeps history and only closes the membership row.
 
 ## Troubleshooting
 

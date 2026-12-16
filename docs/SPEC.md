@@ -191,8 +191,10 @@ Implementation notes:
   new open row from the same day. Database triggers reject overlapping rows.
 - Restore clears the `active_to_day` of the latest row, if that would not overlap.
 - Erase is different from remove: erase permanently deletes a member's personal data
-  (member row, membership rows, their replies and their notices) and writes an audit
-  entry that names only the now-deleted internal member id, not a username.
+  (member row, membership rows, their replies, notices, queued DMs and failed updates
+  that name them) and writes an audit entry that names only the now-deleted internal
+  member id, not a username. A setter role is separate: remove it with
+  `/setters remove`, and task rows keep the setter id for provenance.
 
 ## 8. Score
 
