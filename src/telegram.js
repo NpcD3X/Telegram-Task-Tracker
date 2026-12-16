@@ -53,6 +53,9 @@ export function makeTelegram(token, fetchImpl = globalThis.fetch) {
       async call() {
         return { ok: false, errorCode: 0, retryAfter: null, missingToken: true };
       },
+      async sendDocument() {
+        return { ok: false, errorCode: 0, retryAfter: null, missingToken: true };
+      },
     };
   }
   return {
@@ -80,6 +83,34 @@ export function makeTelegram(token, fetchImpl = globalThis.fetch) {
         // The description is deliberately dropped.
       };
     },
+
+    async sendDocument(chatId, filename, content, { caption = null } = {}) {
+      const form = new FormData();
+      form.append('chat_id', String(chatId));
+      if (caption) form.append('caption', caption);
+      form.append('document', new Blob([content], { type: 'application/json' }), filename);
+      const response = await fetchImpl(`https://api.telegram.org/bot${token}/sendDocument`, {
+        method: 'POST',
+        body: form,
+      });
+      let body = null;
+      try {
+        body = await response.json();
+      } catch {
+        body = null;
+      }
+      if (!body || typeof body !== 'object') {
+        return { ok: false, errorCode: response.status || 0, retryAfter: null };
+      }
+      if (body.ok === true) return { ok: true, result: body.result };
+      return {
+        ok: false,
+        errorCode: Number(body.error_code ?? response.status ?? 0),
+        retryAfter: Number.isFinite(body.parameters?.retry_after)
+          ? Number(body.parameters.retry_after)
+          : null,
+      };
+    },
   };
 }
 
@@ -95,6 +126,12 @@ export function fakeTelegram({ fail = null, results = [] } = {}) {
       const result = results[index] ?? { message_id: 9000 + index + 1, chat: { id: params.chat_id } };
       index += 1;
       return { ok: true, result };
+    },
+    async sendDocument(chatId, filename, content, options = {}) {
+      calls.push({ method: 'sendDocument', chatId, filename, content, options });
+      const failure = typeof fail === 'function' ? fail('sendDocument', { chat_id: chatId }) : fail;
+      if (failure) return failure;
+      return { ok: true, result: { message_id: 9000 + calls.length, chat: { id: chatId } } };
     },
   };
 }
