@@ -923,13 +923,13 @@ async function adminEdit(db, message, args, { now }) {
     const value = args[index + 1];
     if (!value) continue;
     if (field === 'x') {
-      await editMember(db, { memberId: member.id, xUsername: value, actorUserId: message.from.id, now, reason: 'admin edit' });
-      changed.push('X username');
+      const did = await editMember(db, { memberId: member.id, xUsername: value, actorUserId: message.from.id, now, reason: 'admin edit' });
+      if (did) changed.push('X username');
     } else if (field === 'army') {
       const army = await resolveArmy(db, value);
       if (army) {
-        await moveMember(db, { memberId: member.id, armyId: army.id, day: utcDay(now), actorUserId: message.from.id, now, reason: 'admin edit' });
-        changed.push('Army');
+        const row = await moveMember(db, { memberId: member.id, armyId: army.id, day: utcDay(now), actorUserId: message.from.id, now, reason: 'admin edit' });
+        if (row?.army_id === army.id) changed.push('Army');
       }
     } else if (field === 'join') {
       if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
@@ -938,8 +938,8 @@ async function adminEdit(db, message, args, { now }) {
           [member.id],
         );
         if (row) {
-          await backdateMembership(db, { membershipId: row.id, fromDay: value, actorUserId: message.from.id, now, reason: 'admin edit' });
-          changed.push('join day');
+          const did = await backdateMembership(db, { membershipId: row.id, fromDay: value, actorUserId: message.from.id, now, reason: 'admin edit' });
+          if (did) changed.push('join day');
         }
       }
     }
@@ -981,6 +981,14 @@ async function adminSetChat(db, message, args, { now }) {
     await send(db, { chatId: message.chat.id, text: 'Use /setchat <negative-supergroup-id>.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:setchat-bad`, now });
     return;
   }
+  const current = await db.get("SELECT value FROM settings WHERE key = 'supergroup_chat_id'");
+  if (String(current?.value ?? '') === String(chatId)) {
+    await send(db, {
+      chatId: message.chat.id, text: `Supergroup id is already <code>${chatId}</code>.`,
+      dedupeKey: `cmd:${message.chat.id}:${message.message_id}:setchat-same`, now,
+    });
+    return;
+  }
   await db.run(
     `INSERT INTO settings (key, value) VALUES ('supergroup_chat_id', ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
@@ -1011,18 +1019,22 @@ async function adminMapTopic(db, message, args, { now }) {
 async function adminSetters(db, message, args, { now }) {
   const action = args[0]?.toLowerCase();
   if (action === 'add' && /^\d+$/.test(args[1] ?? '')) {
-    await db.run(
+    const result = await db.run(
       'INSERT OR IGNORE INTO setters (user_id, added_by, added_at) VALUES (?, ?, ?)',
       [Number(args[1]), message.from.id, now],
     );
-    await appendAudit(db, { actorUserId: message.from.id, action: 'add_setter', targetType: 'setter', targetId: args[1], reason: null, at: now });
-    await send(db, { chatId: message.chat.id, text: 'Setter added.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:setter-add`, now });
+    if (result.changes > 0) {
+      await appendAudit(db, { actorUserId: message.from.id, action: 'add_setter', targetType: 'setter', targetId: args[1], reason: null, at: now });
+    }
+    await send(db, { chatId: message.chat.id, text: result.changes > 0 ? 'Setter added.' : 'That setter was already present.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:setter-add`, now });
     return;
   }
   if (action === 'remove' && /^\d+$/.test(args[1] ?? '')) {
-    await db.run('DELETE FROM setters WHERE user_id = ?', [Number(args[1])]);
-    await appendAudit(db, { actorUserId: message.from.id, action: 'remove_setter', targetType: 'setter', targetId: args[1], reason: null, at: now });
-    await send(db, { chatId: message.chat.id, text: 'Setter removed.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:setter-rm`, now });
+    const result = await db.run('DELETE FROM setters WHERE user_id = ?', [Number(args[1])]);
+    if (result.changes > 0) {
+      await appendAudit(db, { actorUserId: message.from.id, action: 'remove_setter', targetType: 'setter', targetId: args[1], reason: null, at: now });
+    }
+    await send(db, { chatId: message.chat.id, text: result.changes > 0 ? 'Setter removed.' : 'That id was not a setter.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:setter-rm`, now });
     return;
   }
   const rows = await db.all('SELECT user_id FROM setters ORDER BY user_id');
@@ -1373,6 +1385,11 @@ export async function handleCallback(db, callback, ctx) {
       return;
     }
     try {
+      const settings = await currentSettings(db);
+      if (String(settings[key]) === String(value)) {
+        await answerCallback(db, callback.id, 'No change.', ctx.now);
+        return;
+      }
       await writeSetting(db, key, value);
     } catch {
       await answerCallback(db, callback.id, 'Invalid value.', ctx.now);

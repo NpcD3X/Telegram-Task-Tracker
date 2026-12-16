@@ -184,6 +184,54 @@ test('the settings button changes a setting, edits the screen and writes audit',
   }
 });
 
+test('pressing a setting button for the current value does nothing and audits nothing', async () => {
+  const world = await makeWorld({ members: [] });
+  try {
+    await prepareSupergroup(world);
+    await privateCommand(world, '/settings', { messageId: 121 });
+    const context = await ctx(world);
+    await processUpdate(world.adapter, {
+      update_id: 33,
+      callback_query: {
+        id: 'cb-same',
+        from: { id: ADMIN_ID },
+        message: { message_id: 701, chat: { id: ADMIN_ID, type: 'private' } },
+        data: 's:dn:true',
+      },
+    }, context);
+    assert.equal((await world.adapter.get("SELECT COUNT(*) AS count FROM audit_log WHERE action = 'change_setting'")).count, 0);
+    const answer = await lastText(world);
+    assert.equal(answer.text, 'No change.');
+  } finally {
+    world.close();
+  }
+});
+
+test('all generated callback data stays under 64 bytes and message text under 4096', async () => {
+  const world = await makeWorld({
+    members: [{ username: 'user_a', userId: 1001, joinDay: '2026-06-01' }],
+    tasks: [{ messageId: 1, links: links('https://x.com/setter/status/1') }],
+  });
+  try {
+    await prepareSupergroup(world);
+    for (const [index, text] of ['/settings', '/tasks Global today', '/members 1', '/status', '/duplicates'].entries()) {
+      await privateCommand(world, text, { messageId: 200 + index });
+    }
+    const rows = await world.adapter.all('SELECT * FROM outbox');
+    for (const row of rows) {
+      const params = JSON.parse(row.params_json);
+      assert.ok((params.text ?? '').length <= 4096, row.dedupe_key ?? row.id);
+      for (const keyboardRow of params.reply_markup?.inline_keyboard ?? []) {
+        for (const button of keyboardRow) {
+          assert.ok(Buffer.byteLength(button.callback_data, 'utf8') <= 64, button.callback_data);
+        }
+      }
+    }
+  } finally {
+    world.close();
+  }
+});
+
 test('void and undo buttons change the task and audit the actor', async () => {
   const world = await makeWorld({
     members: [{ username: 'user_a', userId: 1001, joinDay: '2026-06-01' }],
@@ -255,8 +303,8 @@ test('/setchat sets the supergroup id and /maptopic edits the mapping', async ()
   const world = await makeWorld({ members: [] });
   try {
     await prepareSupergroup(world);
-    await privateCommand(world, `/setchat ${CHAT}`, { messageId: 149 });
-    assert.equal((await world.adapter.get("SELECT value FROM settings WHERE key = 'supergroup_chat_id'")).value, String(CHAT));
+    await privateCommand(world, '/setchat -1001000000099', { messageId: 149 });
+    assert.equal((await world.adapter.get("SELECT value FROM settings WHERE key = 'supergroup_chat_id'")).value, '-1001000000099');
     await privateCommand(world, '/maptopic 105 CIS', { messageId: 150 });
     assert.equal((await world.adapter.get('SELECT army_id FROM army_topics WHERE topic_id = 105')).army_id, 5);
     const audit = await world.adapter.get("SELECT * FROM audit_log WHERE action = 'set_supergroup'");
