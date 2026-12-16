@@ -85,6 +85,7 @@ not match.
 - Profile-only X links, bare Telegram chat links with no message number, invite
   links, shortened links and links to other hosts do not count by default.
 - A reply link that is the same as a link inside the task does not count by default.
+- A reply cannot complete an `unrecognised` task; an admin manual completion can.
 - A reply to a reply does not count. Only a reply whose target is a stored task
   message is a completion.
 
@@ -376,9 +377,10 @@ enabled on the host, must contain ids only; the code itself does not log member 
 or the bot token.
 
 `/erase @user confirm` permanently deletes the member row, memberships, that
-member's replies, reply links, notices and manual completions. The audit entry keeps
-only the internal member id, which no longer exists. Removing from tracking is
-different: it keeps history and only closes the membership row.
+member's replies, reply links, notices, manual completions, queued DMs to that id and
+failed updates that name that id. The audit entry keeps only the internal member id,
+which no longer exists. Removing from tracking is different: it keeps history and
+only closes the membership row.
 
 ## Troubleshooting
 
