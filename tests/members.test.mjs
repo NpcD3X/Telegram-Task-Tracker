@@ -119,6 +119,16 @@ test('erase permanently deletes member personal data and keeps an anonymous audi
        VALUES (?, 10, 'duplicate', 1, 1)`,
       [CHAT],
     );
+    await world.adapter.run(
+      `INSERT INTO outbox (method, params_json, dedupe_key, send_after, created_at)
+       VALUES ('sendMessage', ?, 'member-dm', 0, 0)`,
+      [JSON.stringify({ chat_id: 1001, text: 'private' })],
+    );
+    await world.adapter.run(
+      `INSERT INTO failed_updates (update_json, received_at, last_error)
+       VALUES (?, 0, 'Error')`,
+      [JSON.stringify({ update_id: 9, message: { from: { id: 1001 }, text: 'private' } })],
+    );
     await eraseMember(world.adapter, {
       memberId, actorUserId: 1, now: ts('2026-06-03'), reason: 'request',
     });
@@ -129,6 +139,8 @@ test('erase permanently deletes member personal data and keeps an anonymous audi
       ['SELECT COUNT(*) AS n FROM links WHERE chat_id = ? AND message_id = 10', [CHAT]],
       ['SELECT COUNT(*) AS n FROM notices WHERE reply_chat_id = ? AND reply_message_id = 10', [CHAT]],
       ['SELECT COUNT(*) AS n FROM duplicate_overrides WHERE reply_chat_id = ? AND reply_message_id = 10', [CHAT]],
+      ["SELECT COUNT(*) AS n FROM outbox WHERE dedupe_key = 'member-dm'", []],
+      ['SELECT COUNT(*) AS n FROM failed_updates', []],
     ]) {
       const row = await world.adapter.get(sql, params);
       assert.equal(row.n, 0, sql);

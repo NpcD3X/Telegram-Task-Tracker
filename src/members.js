@@ -414,6 +414,38 @@ export async function eraseMember(db, { memberId, actorUserId, now, reason = nul
     }
   }
 
+  if (member.user_id !== null) {
+    const outboxRows = await db.all('SELECT id, params_json FROM outbox');
+    for (const row of outboxRows) {
+      try {
+        const params = JSON.parse(row.params_json);
+        if (Number(params.chat_id) === Number(member.user_id)) {
+          await db.run('DELETE FROM outbox WHERE id = ?', [row.id]);
+        }
+      } catch {
+        // A malformed outbox row is not personal data.
+      }
+    }
+    const failedRows = await db.all('SELECT id, update_json FROM failed_updates');
+    for (const row of failedRows) {
+      try {
+        const update = JSON.parse(row.update_json);
+        const ids = [
+          update.message?.from?.id,
+          update.edited_message?.from?.id,
+          update.callback_query?.from?.id,
+          update.message?.left_chat_member?.id,
+          update.edited_message?.left_chat_member?.id,
+        ];
+        if (ids.some((id) => Number(id) === Number(member.user_id))) {
+          await db.run('DELETE FROM failed_updates WHERE id = ?', [row.id]);
+        }
+      } catch {
+        // Raw invalid JSON cannot be attributed to this member.
+      }
+    }
+  }
+
   await db.run('DELETE FROM manual_completions WHERE member_id = ?', [memberId]);
   await db.run('DELETE FROM memberships WHERE member_id = ?', [memberId]);
   await db.run('DELETE FROM members WHERE id = ?', [memberId]);
