@@ -23,6 +23,7 @@ import {
   getMemberAudit,
   getMemberScore,
   getScoreRows,
+  isValidDay,
   listOpenDuplicateNotices,
   listUnclassifiedReplies,
   listUnrecognisedTasks,
@@ -849,7 +850,11 @@ async function adminAddMember(db, message, parsed, { now }) {
     return;
   }
   const dateToken = parsed.args[1];
-  const joinDay = dateToken && /^\d{4}-\d{2}-\d{2}$/.test(dateToken) ? dateToken : utcDay(now);
+  if (dateToken && !isValidDay(dateToken)) {
+    await send(db, { chatId: message.chat.id, text: 'Invalid join day. Use YYYY-MM-DD.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:add-day`, now });
+    return;
+  }
+  const joinDay = dateToken || utcDay(now);
   const lines = parseMemberLines(parsed.body);
   if (lines.length === 0) {
     await send(db, { chatId: message.chat.id, text: 'No member lines after the first line.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:add-lines`, now });
@@ -885,7 +890,11 @@ async function adminRemove(db, message, args, { now, remove = false }) {
     return;
   }
   if (remove) {
-    const day = args[1] && /^\d{4}-\d{2}-\d{2}$/.test(args[1]) ? args[1] : utcDay(now);
+    const day = args[1] || utcDay(now);
+    if (!isValidDay(day)) {
+      await send(db, { chatId: message.chat.id, text: 'Invalid day. Use YYYY-MM-DD.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:remove-day`, now });
+      return;
+    }
     await removeMember(db, { memberId: member.id, day, actorUserId: message.from.id, now, reason: 'admin remove' });
     await send(db, { chatId: message.chat.id, text: `Removed ${escapeHtml(displayName(member))} from ${escapeHtml(day)}.`, dedupeKey: `cmd:${message.chat.id}:${message.message_id}:removed`, now });
   } else {
@@ -932,7 +941,7 @@ async function adminEdit(db, message, args, { now }) {
         if (row?.army_id === army.id) changed.push('Army');
       }
     } else if (field === 'join') {
-      if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+      if (isValidDay(value)) {
         const row = await db.get(
           'SELECT * FROM memberships WHERE member_id = ? ORDER BY active_from_day DESC, id DESC LIMIT 1',
           [member.id],
