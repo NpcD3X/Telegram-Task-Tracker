@@ -57,6 +57,29 @@ test('a pending member is linked on sight and a changed username is updated', as
   }
 });
 
+test('adding an existing username does not create a second member row', async () => {
+  const world = await makeWorld({
+    members: [{ username: 'user_a', userId: 1001, joinDay: '2026-06-01' }],
+  });
+  try {
+    const result = await addMember(world.adapter, {
+      username: 'user_a', armyId: 1, joinDay: '2026-06-01',
+      actorUserId: 1, now: ts('2026-06-02'),
+    });
+    assert.equal(result.memberId, world.memberId('user_a'));
+    assert.equal((await world.adapter.get("SELECT COUNT(*) AS count FROM members WHERE username = 'user_a'")).count, 1);
+    await assert.rejects(
+      addMember(world.adapter, {
+        username: 'user_a', userId: 2002, armyId: 1, joinDay: '2026-06-01',
+        actorUserId: 1, now: ts('2026-06-02'),
+      }),
+      /already linked/,
+    );
+  } finally {
+    world.close();
+  }
+});
+
 test('members can be added by numeric id and edited', async () => {
   const world = await makeWorld({ members: [] });
   try {

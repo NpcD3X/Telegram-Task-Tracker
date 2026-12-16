@@ -78,22 +78,23 @@ export async function addMember(db, {
   let linked = false;
 
   if (!member && cleanUser) {
-    const pending = await findPendingByUsername(db, cleanUser);
-    if (pending) {
-      member = pending;
-      if (userId !== null) {
+    const byName = await db.get('SELECT * FROM members WHERE username = ?', [cleanUser]);
+    if (byName) {
+      member = byName;
+      if (userId !== null && byName.user_id === null) {
         await db.run(
           'UPDATE members SET user_id = ?, x_username = COALESCE(?, x_username) WHERE id = ?',
-          [userId, cleanX, pending.id],
+          [userId, cleanX, byName.id],
         );
         linked = true;
+      } else if (userId !== null && byName.user_id !== userId) {
+        throw new Error('username is already linked to another member');
       }
     }
   }
 
   if (!member && userId) {
-    const pendingByUser = await findMemberByUserId(db, userId);
-    member = pendingByUser;
+    member = await findMemberByUserId(db, userId);
   }
 
   if (!member) {
