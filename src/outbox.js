@@ -76,10 +76,14 @@ export async function drainOutbox(db, {
   now,
   budget = 10,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  immediateOnly = false,
 }) {
+  const filter = immediateOnly
+    ? "AND notice_kind IS NULL AND method <> 'backup'"
+    : '';
   const rows = await db.all(
     `SELECT * FROM outbox
-     WHERE sent_at IS NULL AND send_after <= ?
+     WHERE sent_at IS NULL AND send_after <= ? ${filter}
      ORDER BY send_after, id
      LIMIT ?`,
     [now, budget],
