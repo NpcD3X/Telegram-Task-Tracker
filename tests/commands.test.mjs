@@ -251,6 +251,21 @@ test('/void and /undo accept a pasted link, and /complete and /uncomplete work',
   }
 });
 
+test('/setchat sets the supergroup id and /maptopic edits the mapping', async () => {
+  const world = await makeWorld({ members: [] });
+  try {
+    await prepareSupergroup(world);
+    await privateCommand(world, `/setchat ${CHAT}`, { messageId: 149 });
+    assert.equal((await world.adapter.get("SELECT value FROM settings WHERE key = 'supergroup_chat_id'")).value, String(CHAT));
+    await privateCommand(world, '/maptopic 105 CIS', { messageId: 150 });
+    assert.equal((await world.adapter.get('SELECT army_id FROM army_topics WHERE topic_id = 105')).army_id, 5);
+    const audit = await world.adapter.get("SELECT * FROM audit_log WHERE action = 'set_supergroup'");
+    assert.ok(audit);
+  } finally {
+    world.close();
+  }
+});
+
 test('bulk add, member list, relink, remove, restore and erase commands work', async () => {
   const world = await makeWorld({ members: [] });
   try {

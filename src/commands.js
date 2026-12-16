@@ -975,6 +975,27 @@ async function adminTopics(db, message, { now }) {
   await send(db, { chatId: message.chat.id, text: lines.join('\n'), dedupeKey: `cmd:${message.chat.id}:${message.message_id}:topics`, now });
 }
 
+async function adminSetChat(db, message, args, { now }) {
+  const chatId = Number(args[0]);
+  if (!Number.isSafeInteger(chatId) || chatId >= 0) {
+    await send(db, { chatId: message.chat.id, text: 'Use /setchat <negative-supergroup-id>.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:setchat-bad`, now });
+    return;
+  }
+  await db.run(
+    `INSERT INTO settings (key, value) VALUES ('supergroup_chat_id', ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    [String(chatId)],
+  );
+  await appendAudit(db, {
+    actorUserId: message.from.id, action: 'set_supergroup', targetType: 'setting',
+    targetId: 'supergroup_chat_id', reason: null, details: { chat_id: chatId }, at: now,
+  });
+  await send(db, {
+    chatId: message.chat.id, text: `Supergroup id set to <code>${chatId}</code>.`,
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:setchat`, now,
+  });
+}
+
 async function adminMapTopic(db, message, args, { now }) {
   const topicId = Number(args[0]);
   const army = await resolveArmy(db, args[1]);
@@ -1030,6 +1051,7 @@ function adminHelp() {
 /duplicates   /override &lt;reply-link&gt; [reason]
 /unrecognised   /unclassified
 /settings   /status   /backup   /retryfailed
+/setchat &lt;supergroup-id&gt;
 /topics   /maptopic &lt;topic&gt; &lt;Army&gt;   /setters</pre>`;
 }
 
@@ -1125,6 +1147,9 @@ async function handleAdminCommand(db, message, parsed, ctx) {
     case 'retryfailed':
       await adminRetry(db, message, ctx);
       return true;
+    case 'setchat':
+      await adminSetChat(db, message, args, ctx);
+      return true;
     case 'topics':
       await adminTopics(db, message, ctx);
       return true;
@@ -1151,7 +1176,7 @@ export async function handlePrivateCommand(db, message, ctx) {
     'admin', 'members', 'unlinked', 'member', 'addmember', 'remove', 'restore',
     'relink', 'editmember', 'erase', 'missed', 'audit', 'tasks', 'void', 'undo',
     'complete', 'uncomplete', 'duplicates', 'override', 'unrecognised', 'unclassified',
-    'settings', 'status', 'backup', 'retryfailed', 'topics', 'maptopic', 'setters',
+    'settings', 'status', 'backup', 'retryfailed', 'setchat', 'topics', 'maptopic', 'setters',
   ]);
 
   if (parsed.command === 'start' || parsed.command === 'month') {
