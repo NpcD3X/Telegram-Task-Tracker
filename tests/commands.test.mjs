@@ -67,6 +67,28 @@ test('a member /start shows score, split and outstanding task links', async () =
   }
 });
 
+test('/outstanding paginates every remaining task with a link', async () => {
+  const world = await makeWorld({
+    members: [{ username: 'user_a', userId: 1001, joinDay: '2026-06-01' }],
+    tasks: Array.from({ length: 25 }, (_, index) => ({
+      messageId: 100 + index,
+      day: '2026-06-01',
+      links: links(`https://x.com/setter/status/${100 + index}`),
+    })),
+  });
+  try {
+    await prepareSupergroup(world);
+    await privateCommand(world, '/outstanding 2026-06 3', { fromId: 1001, username: 'user_a', messageId: 55 });
+    const text = (await lastText(world)).text;
+    assert.match(text, /Page 3\/3/);
+    assert.match(text, /2026-06-01/);
+    assert.match(text, /https:\/\/t\.me\/c\//);
+    assert.match(text, /no reply/);
+  } finally {
+    world.close();
+  }
+});
+
 test('an unlinked member is told what to do; /myid shows the numeric id', async () => {
   const world = await makeWorld({ members: [] });
   try {
