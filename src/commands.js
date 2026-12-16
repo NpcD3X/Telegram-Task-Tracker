@@ -1,0 +1,1491 @@
+// Member and admin interface: private commands, inline buttons, tables, audit
+// views, settings, status, backup, and the manual task tool.
+//
+// All dynamic text is HTML-escaped. Button data stays under 64 bytes. Long lists
+// are paginated by a page argument and a fixed page size.
+
+import {
+  SETTING_DEFINITIONS,
+  readSettings,
+  settingsText,
+  writeSetting,
+} from './settings.js';
+import {
+  addDuplicateOverride,
+  addManualCompletion,
+  addDays,
+  appendAudit,
+  armyAverage,
+  countRows,
+  displayName,
+  findTasksByPastedLink,
+  formatScore,
+  getMemberAudit,
+  getMemberScore,
+  getScoreRows,
+  listOpenDuplicateNotices,
+  listUnclassifiedReplies,
+  listUnrecognisedTasks,
+  parseRange,
+  percentageTenths,
+  rankRows,
+  removeManualCompletion,
+  splitLabel,
+  undoVoidTask,
+  utcDay,
+  voidTask,
+} from './scoring.js';
+import {
+  addMember,
+  backdateMembership,
+  editMember,
+  eraseMember,
+  findMemberById,
+  findMemberByUserId,
+  listArmies,
+  listArmyTopics,
+  listMembers,
+  listUnlinkedMembers,
+  mapArmyTopic,
+  moveMember,
+  parseMemberLines,
+  relinkMember,
+  removeMember,
+  restoreMember,
+} from './members.js';
+import { escapeHtml, messageLink, utcTimeLabel } from './telegram.js';
+import { enqueueOutbox } from './outbox.js';
+import { extractLinks, parseLink } from './links.js';
+import { reconcileNoticesForTask, reconcileReplyNotice, NOTICE_STATUS_LABELS } from './notices.js';
+import { storeTask } from './store.js';
+import { recordSetterReceipt, taskTypeLabel } from './receipts.js';
+
+const PAGE = 12;
+
+export const SETTING_SHORT = {
+  duplicate_notice_enabled: 'dn',
+  notify_wrong_type: 'nw',
+  profile_only_x_counts: 'px',
+  bare_chat_link_counts: 'bc',
+  shortened_links_count: 'sl',
+  dedupe_scope: 'ds',
+  army_average: 'aa',
+  task_own_link_counts: 'ol',
+};
+
+const SHORT_TO_SETTING = Object.fromEntries(
+  Object.entries(SETTING_SHORT).map(([key, value]) => [value, key]),
+);
+
+function fit(value, width) {
+  const text = String(value);
+  return text.length > width ? `${text.slice(0, width - 1)}…` : text;
+}
+
+function pad(value, width) {
+  return fit(value, width).padEnd(width);
+}
+
+function utcLabel(timestampSeconds) {
+  return new Date(timestampSeconds * 1000).toISOString().slice(0, 16).replace('T', ' ');
+}
+
+function escapeLink(url) {
+  return escapeHtml(url);
+}
+
+function taskAnchor(chatId, messageId, topicId, label = 'open task') {
+  const href = messageLink(chatId, messageId, topicId);
+  if (!href) return `message ${messageId}`;
+  return `<a href="${escapeLink(href)}">${label}</a>`;
+}
+
+function commandOf(text) {
+  const firstLine = String(text).split('\n')[0].trim();
+  const match = /^\/([A-Za-z0-9_]+)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$/.exec(firstLine);
+  if (!match) return null;
+  return {
+    command: match[1].toLowerCase(),
+    args: (match[2] ?? '').split(/\s+/).filter(Boolean),
+    firstLine,
+    body: String(text).split('\n').slice(1).join('\n'),
+  };
+}
+
+function isAdmin(userId, adminIds) {
+  return adminIds.includes(Number(userId));
+}
+
+async function send(db, {
+  chatId, threadId = 0, replyTo = null, text, keyboard = null, dedupeKey, now,
+}) {
+  const clipped = text.length > 3900
+    ? `${text.slice(0, 3860)}\n… (shortened)`
+    : text;
+  const params = { chat_id: chatId, text: clipped, parse_mode: 'HTML' };
+  if (threadId && threadId > 0) params.message_thread_id = threadId;
+  if (replyTo !== null) {
+    params.reply_parameters = { message_id: replyTo, allow_sending_without_reply: true };
+  }
+  if (keyboard && keyboard.length) params.reply_markup = { inline_keyboard: keyboard };
+  return enqueueOutbox(db, {
+    method: 'sendMessage',
+    params,
+    dedupeKey,
+    sendAfter: now,
+    now,
+  });
+}
+
+function keyboard(rows) {
+  return rows.length ? rows : null;
+}
+
+async function answerCallback(db, callbackId, text, now) {
+  await enqueueOutbox(db, {
+    method: 'answerCallbackQuery',
+    params: { callback_query_id: callbackId, text },
+    dedupeKey: `callback-answer:${callbackId}`,
+    sendAfter: now,
+    now,
+  });
+}
+
+async function resolveArmy(db, token) {
+  if (!token) return null;
+  const armies = await listArmies(db);
+  const lower = String(token).toLowerCase();
+  return armies.find((army) => army.name.toLowerCase() === lower || String(army.id) === lower) ?? null;
+}
+
+async function resolveMember(db, token) {
+  if (!token) return null;
+  const value = String(token);
+  if (value.startsWith('@')) {
+    const username = value.slice(1).toLowerCase();
+    return db.get('SELECT * FROM members WHERE username = ?', [username]);
+  }
+  if (/^\d+$/.test(value)) {
+    const byUser = await db.get('SELECT * FROM members WHERE user_id = ?', [value]);
+    if (byUser) return byUser;
+    return db.get('SELECT * FROM members WHERE id = ?', [value]);
+  }
+  return db.get('SELECT * FROM members WHERE username = ?', [value.toLowerCase()]);
+}
+
+async function supergroupChatId(db) {
+  const row = await db.get("SELECT value FROM settings WHERE key = 'supergroup_chat_id'");
+  const value = Number(row?.value ?? '');
+  return Number.isSafeInteger(value) && value < 0 ? value : null;
+}
+
+async function currentSettings(db) {
+  return readSettings(db);
+}
+
+function settingNext(key, value) {
+  if (key === 'dedupe_scope') return value === 'all' ? 'month' : 'all';
+  if (key === 'army_average') return value === 'mean_of_members' ? 'overall' : 'mean_of_members';
+  if (typeof value === 'boolean') return value ? 'false' : 'true';
+  return value === 'true' ? 'false' : 'true';
+}
+
+function settingsScreen(settings) {
+  const rows = SETTING_DEFINITIONS.map((definition) => [{
+    text: `${SETTING_SHORT[definition.key]} = ${settings[definition.key]}`,
+    callback_data: `s:${SETTING_SHORT[definition.key]}:${settingNext(definition.key, settings[definition.key])}`,
+  }]);
+  return {
+    text: `<b>Settings</b>\n<pre>${escapeHtml(settingsText(settings))}</pre>`,
+    keyboard: rows,
+  };
+}
+
+async function memberHome(db, message, { settings, now }) {
+  const from = message.from;
+  const member = await findMemberByUserId(db, from.id);
+  const chatId = message.chat.id;
+  const dedupeBase = `cmd:${chatId}:${message.message_id}`;
+  if (!member) {
+    await send(db, {
+      chatId,
+      text: 'You are not linked to a member yet. Send /myid and give that number to an admin, or ask an admin to add your @username.',
+      dedupeKey: `${dedupeBase}:not-linked`,
+      now,
+    });
+    return;
+  }
+
+  const range = parseRange('this month', now);
+  const score = await getMemberScore(db, {
+    memberId: member.id, startDay: range.startDay, endDayExclusive: range.endDayExclusive, settings,
+  });
+  const outstanding = (await getMemberAudit(db, {
+    memberId: member.id, startDay: range.startDay, endDayExclusive: range.endDayExclusive, settings,
+  })).filter((row) => !row.is_counted);
+
+  const lines = [
+    `<b>Your score — ${escapeHtml(range.label)}</b>`,
+    `<pre>${formatScore(score.counted, score.eligible)}</pre>`,
+    `<pre>${splitLabel(score.x_counted, score.x_eligible, score.chat_counted, score.chat_eligible)}</pre>`,
+  ];
+  if (outstanding.length === 0) {
+    lines.push('No outstanding tasks in this range.');
+  } else {
+    lines.push(`<b>Outstanding (${outstanding.length})</b>`);
+    for (const row of outstanding.slice(0, 20)) {
+      lines.push(
+        `• ${escapeHtml(row.posted_day)} ${escapeHtml(row.type)} — ${taskAnchor(row.chat_id, row.message_id, row.topic_id)}`,
+      );
+    }
+    if (outstanding.length > 20) {
+      lines.push(`… and ${outstanding.length - 20} more. Use /score with a shorter range.`);
+    }
+  }
+  lines.push('Use /score 2026-06 or /score 2026-06-01..2026-06-30 for a month or range.');
+  await send(db, {
+    chatId,
+    text: lines.join('\n'),
+    dedupeKey: `${dedupeBase}:home`,
+    now,
+  });
+}
+
+async function memberScoreRange(db, message, rangeText, { settings, now }) {
+  const member = await findMemberByUserId(db, message.from.id);
+  if (!member) return memberHome(db, message, { settings, now });
+  const range = parseRange(rangeText || 'this month', now);
+  if (!range) {
+    await send(db, {
+      chatId: message.chat.id,
+      text: 'Use a month like 2026-06, a single day, or a range like 2026-06-01..2026-06-30.',
+      dedupeKey: `cmd:${message.chat.id}:${message.message_id}:bad-range`,
+      now,
+    });
+    return;
+  }
+  const score = await getMemberScore(db, {
+    memberId: member.id, startDay: range.startDay, endDayExclusive: range.endDayExclusive, settings,
+  });
+  const outstanding = (await getMemberAudit(db, {
+    memberId: member.id, startDay: range.startDay, endDayExclusive: range.endDayExclusive, settings,
+  })).filter((row) => !row.is_counted);
+  const lines = [
+    `<b>Your score — ${escapeHtml(range.label)}</b>`,
+    `<pre>${formatScore(score.counted, score.eligible)}</pre>`,
+    `<pre>${splitLabel(score.x_counted, score.x_eligible, score.chat_counted, score.chat_eligible)}</pre>`,
+  ];
+  if (outstanding.length) {
+    lines.push(`<b>Outstanding (${outstanding.length})</b>`);
+    for (const row of outstanding.slice(0, 20)) {
+      lines.push(`• ${escapeHtml(row.posted_day)} — ${taskAnchor(row.chat_id, row.message_id, row.topic_id)}`);
+    }
+    if (outstanding.length > 20) lines.push(`… and ${outstanding.length - 20} more.`);
+  } else {
+    lines.push('No outstanding tasks in this range.');
+  }
+  await send(db, {
+    chatId: message.chat.id,
+    text: lines.join('\n'),
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:score`,
+    now,
+  });
+}
+
+function scoreTable(rows, rangeLabel, average) {
+  const lines = rows.map((row) => `${pad(escapeHtml(displayName(row)), 22)} ${formatScore(row.counted, row.eligible).padStart(16)}`);
+  return `<b>${escapeHtml(rangeLabel)}</b>\n<pre>${lines.join('\n')}</pre>\nAverage: ${escapeHtml(average)}`;
+}
+
+async function adminScore(db, message, args, { settings, now, adminIds }) {
+  const chatId = message.chat.id;
+  const army = await resolveArmy(db, args[0]);
+  if (!army) {
+    await send(db, {
+      chatId, text: 'Use /score <Army> [YYYY-MM or range] [page].', dedupeKey: `cmd:${chatId}:${message.message_id}:bad-army`, now,
+    });
+    return;
+  }
+  const range = parseRange(args[1] || 'this month', now);
+  if (!range) {
+    await send(db, {
+      chatId, text: 'Invalid range. Use 2026-06 or 2026-06-01..2026-06-30.', dedupeKey: `cmd:${chatId}:${message.message_id}:bad-range2`, now,
+    });
+    return;
+  }
+  const page = Math.max(1, Number(args[2] ?? 1) || 1);
+  const rows = rankRows(await getScoreRows(db, {
+    armyId: army.id, startDay: range.startDay, endDayExclusive: range.endDayExclusive, settings,
+  }));
+  const slice = rows.slice((page - 1) * PAGE, page * PAGE);
+  const average = armyAverage(rows, settings.army_average);
+  const totalPages = Math.max(1, Math.ceil(rows.length / PAGE));
+  const text = `${scoreTable(slice, `${army.name} Army — ${range.label}`, average)}\nPage ${page}/${totalPages}`;
+  await send(db, {
+    chatId, text, dedupeKey: `cmd:${chatId}:${message.message_id}:score:${page}`, now,
+  });
+}
+
+async function adminMissed(db, message, args, { settings, now }) {
+  const army = await resolveArmy(db, args[0]);
+  if (!army) {
+    await send(db, { chatId: message.chat.id, text: 'Use /missed <Army> [70|85|90|custom] [range].', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:missed-army`, now });
+    return;
+  }
+  let threshold = 85;
+  let rangeText = 'this month';
+  if (args[1] && /^\d+(\.\d+)?$/.test(args[1])) {
+    threshold = Number(args[1]);
+    rangeText = args[2] || 'this month';
+  } else if (args[1]) {
+    rangeText = args[1];
+  }
+  const range = parseRange(rangeText, now);
+  if (!range || threshold < 0 || threshold > 100) {
+    await send(db, { chatId: message.chat.id, text: 'Invalid threshold or range.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:missed-bad`, now });
+    return;
+  }
+  const rows = rankRows(await getScoreRows(db, {
+    armyId: army.id, startDay: range.startDay, endDayExclusive: range.endDayExclusive, settings,
+  })).filter((row) => {
+    const tenths = percentageTenths(row.counted, row.eligible);
+    return tenths !== null && tenths < threshold * 10;
+  });
+  const lines = [`<b>${escapeHtml(army.name)} below ${threshold}% — ${escapeHtml(range.label)}</b>`];
+  if (rows.length === 0) lines.push('Nobody.');
+  for (const row of rows.slice(0, 30)) {
+    lines.push(`• ${escapeHtml(displayName(row))} — ${formatScore(row.counted, row.eligible)} — /audit ${escapeHtml(displayName(row))}`);
+  }
+  await send(db, {
+    chatId: message.chat.id, text: lines.join('\n'), dedupeKey: `cmd:${message.chat.id}:${message.message_id}:missed`, now,
+  });
+}
+
+function auditText(member, rows, range, page) {
+  const totalPages = Math.max(1, Math.ceil(rows.length / PAGE));
+  const lines = [`<b>${escapeHtml(displayName(member))} — ${escapeHtml(range.label)}</b>`];
+  for (const row of rows.slice((page - 1) * PAGE, page * PAGE)) {
+    const mark = row.is_counted ? '✅' : '❌';
+    lines.push(
+      `${mark} ${escapeHtml(row.posted_day)} ${escapeHtml(utcTimeLabel(row.posted_at))} ${escapeHtml(row.type)} — ${taskAnchor(row.chat_id, row.message_id, row.topic_id)} — ${escapeHtml(row.flag_reason)}`,
+    );
+  }
+  lines.push(`Page ${page}/${totalPages}`);
+  return lines.join('\n');
+}
+
+async function adminAudit(db, message, args, { settings, now }) {
+  const member = await resolveMember(db, args[0]);
+  if (!member) {
+    await send(db, { chatId: message.chat.id, text: 'Use /audit @username|id [range] [page].', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:audit-member`, now });
+    return;
+  }
+  const range = parseRange(args[1] || 'this month', now);
+  const page = Math.max(1, Number(args[2] ?? 1) || 1);
+  if (!range) {
+    await send(db, { chatId: message.chat.id, text: 'Invalid range.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:audit-range`, now });
+    return;
+  }
+  const rows = await getMemberAudit(db, {
+    memberId: member.id, startDay: range.startDay, endDayExclusive: range.endDayExclusive, settings,
+  });
+  const score = await getMemberScore(db, {
+    memberId: member.id, startDay: range.startDay, endDayExclusive: range.endDayExclusive, settings,
+  });
+  const split = splitLabel(score.x_counted, score.x_eligible, score.chat_counted, score.chat_eligible);
+  await send(db, {
+    chatId: message.chat.id,
+    text: `${auditText(member, rows, range, page)}\n${escapeHtml(split)}`,
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:audit:${page}`,
+    now,
+  });
+}
+
+function weekStart(day) {
+  const date = new Date(`${day}T00:00:00Z`);
+  const offset = (date.getUTCDay() + 6) % 7;
+  return addDays(day, -offset);
+}
+
+async function armyTasks(db, armyId, startDay, endDayExclusive) {
+  const rows = await db.all(
+    `SELECT t.chat_id, t.message_id, t.topic_id, t.type, t.posted_at, t.voided_at,
+            l.url
+     FROM tasks t
+     LEFT JOIN links l ON l.chat_id = t.chat_id AND l.message_id = t.message_id
+                       AND l.origin = 'task' AND l.removed_at IS NULL
+     WHERE t.army_id = ? AND t.posted_day >= ? AND t.posted_day < ?
+       AND t.voided_at IS NULL
+     ORDER BY t.posted_at DESC, t.message_id DESC
+     LIMIT 100`,
+    [armyId, startDay, endDayExclusive],
+  );
+  const map = new Map();
+  for (const row of rows) {
+    const key = `${row.chat_id}:${row.message_id}`;
+    if (!map.has(key)) map.set(key, { ...row, links: [] });
+    if (row.url) map.get(key).links.push(row.url);
+  }
+  return [...map.values()];
+}
+
+async function adminTasks(db, message, args, { now }) {
+  const army = await resolveArmy(db, args[0]);
+  if (!army) {
+    await send(db, { chatId: message.chat.id, text: 'Use /tasks <Army> [today|week] [page].', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:tasks-army`, now });
+    return;
+  }
+  const period = (args[1] ?? 'today').toLowerCase();
+  const today = utcDay(now);
+  const startDay = period === 'week' ? weekStart(today) : today;
+  const endDayExclusive = addDays(today, 1);
+  const rows = await armyTasks(db, army.id, startDay, endDayExclusive);
+  const page = Math.max(1, Number(args[2] ?? 1) || 1);
+  const slice = rows.slice((page - 1) * 8, page * 8);
+  const lines = [`<b>${escapeHtml(army.name)} tasks — ${period === 'week' ? 'this week' : 'today'}</b>`];
+  if (slice.length === 0) lines.push('No tasks.');
+  const buttons = [];
+  for (const row of slice) {
+    const link = row.links[0] ? `<a href="${escapeLink(row.links[0])}">setter link</a>` : 'no link';
+    lines.push(`${escapeHtml(utcLabel(row.posted_at))} ${escapeHtml(row.type)} — ${taskAnchor(row.chat_id, row.message_id, row.topic_id)} — ${link}`);
+    buttons.push([{
+      text: `Remove ${utcTimeLabel(row.posted_at)} #${row.message_id}`,
+      callback_data: `v:${row.chat_id}:${row.message_id}`,
+    }]);
+  }
+  lines.push(`Page ${page}/${Math.max(1, Math.ceil(rows.length / 8))}`);
+  await send(db, {
+    chatId: message.chat.id,
+    text: lines.join('\n'),
+    keyboard: keyboard(buttons),
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:tasks:${page}`,
+    now,
+  });
+}
+
+async function taskChoices(db, tasks, chooseVoid, chatId, dedupeKey, now) {
+  const lines = ['<b>Matching tasks</b>'];
+  const buttons = [];
+  for (const task of tasks.slice(0, 10)) {
+    lines.push(`${escapeHtml(task.army_name ?? '')} ${escapeHtml(utcLabel(task.posted_at))} — ${taskAnchor(task.chat_id, task.message_id, task.topic_id)}`);
+    if (task.voided_at === null) {
+      buttons.push([{ text: `Void #${task.message_id}`, callback_data: `v:${task.chat_id}:${task.message_id}` }]);
+    } else {
+      buttons.push([{ text: `Undo #${task.message_id}`, callback_data: `u:${task.chat_id}:${task.message_id}` }]);
+    }
+  }
+  await send(db, { chatId, text: lines.join('\n'), keyboard: keyboard(buttons), dedupeKey, now });
+  return chooseVoid;
+}
+
+async function adminVoid(db, message, args, { now, settings }) {
+  const link = parseLink(args[0] ?? '');
+  if (!link) {
+    await send(db, { chatId: message.chat.id, text: 'Use /void <link>.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:void-bad`, now });
+    return;
+  }
+  const tasks = await findTasksByPastedLink(db, args[0]);
+  if (tasks.length === 0) {
+    await send(db, { chatId: message.chat.id, text: 'No task uses that link.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:void-none`, now });
+    return;
+  }
+  if (tasks.length > 1) {
+    await taskChoices(db, tasks, true, message.chat.id, `cmd:${message.chat.id}:${message.message_id}:void-choice`, now);
+    return;
+  }
+  const task = tasks[0];
+  if (task.voided_at !== null) {
+    await taskChoices(db, tasks, true, message.chat.id, `cmd:${message.chat.id}:${message.message_id}:void-already`, now);
+    return;
+  }
+  await voidTask(db, {
+    chatId: task.chat_id, messageId: task.message_id, actorUserId: message.from.id,
+    reason: 'admin void', now,
+  });
+  await reconcileNoticesForTask(db, {
+    task: { chat_id: task.chat_id, message_id: task.message_id }, settings, now,
+  });
+  await send(db, {
+    chatId: message.chat.id,
+    text: `Voided task #${task.message_id}.`,
+    keyboard: [[{ text: 'Undo', callback_data: `u:${task.chat_id}:${task.message_id}` }]],
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:voided`,
+    now,
+  });
+}
+
+async function adminUndo(db, message, args, { now, settings }) {
+  const tasks = await findTasksByPastedLink(db, args[0] ?? '');
+  if (tasks.length === 0) {
+    await send(db, { chatId: message.chat.id, text: 'No task uses that link.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:undo-none`, now });
+    return;
+  }
+  if (tasks.length > 1) {
+    await taskChoices(db, tasks, false, message.chat.id, `cmd:${message.chat.id}:${message.message_id}:undo-choice`, now);
+    return;
+  }
+  const task = tasks[0];
+  if (task.voided_at === null) {
+    await send(db, { chatId: message.chat.id, text: 'That task is not voided.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:undo-active`, now });
+    return;
+  }
+  await undoVoidTask(db, {
+    chatId: task.chat_id, messageId: task.message_id, actorUserId: message.from.id,
+    reason: 'admin undo', now,
+  });
+  await reconcileNoticesForTask(db, {
+    task: { chat_id: task.chat_id, message_id: task.message_id }, settings, now,
+  });
+  await send(db, {
+    chatId: message.chat.id, text: `Undone task #${task.message_id}.`,
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:undone`, now,
+  });
+}
+
+async function findActiveTaskByLink(db, raw) {
+  return (await findTasksByPastedLink(db, raw)).filter((task) => task.voided_at === null);
+}
+
+async function manualCompletion(db, message, args, { now, settings, remove = false }) {
+  const member = await resolveMember(db, args[0]);
+  const tasks = await findActiveTaskByLink(db, args[1]);
+  const reason = args.slice(2).join(' ') || (remove ? 'manual remove' : 'manual completion');
+  if (!member || tasks.length !== 1) {
+    if (member && tasks.length > 1) {
+      const buttons = tasks.slice(0, 10).map((task) => [{
+        text: `${remove ? 'Remove' : 'Add'} #${task.message_id}`,
+        callback_data: `${remove ? 'n' : 'c'}:${task.chat_id}:${task.message_id}:${member.id}`,
+      }]);
+      await send(db, {
+        chatId: message.chat.id,
+        text: 'Which task?',
+        keyboard: keyboard(buttons),
+        dedupeKey: `cmd:${message.chat.id}:${message.message_id}:manual-choice`,
+        now,
+      });
+      return;
+    }
+    await send(db, {
+      chatId: message.chat.id,
+      text: `Use /${remove ? 'uncomplete' : 'complete'} @username|id <task-link> [reason].`,
+      dedupeKey: `cmd:${message.chat.id}:${message.message_id}:manual-bad`,
+      now,
+    });
+    return;
+  }
+  if (remove) {
+    await removeManualCompletion(db, {
+      taskChatId: tasks[0].chat_id, taskMessageId: tasks[0].message_id,
+      memberId: member.id, actorUserId: message.from.id, reason, now,
+    });
+  } else {
+    await addManualCompletion(db, {
+      taskChatId: tasks[0].chat_id, taskMessageId: tasks[0].message_id,
+      memberId: member.id, actorUserId: message.from.id, reason, now,
+    });
+  }
+  await send(db, {
+    chatId: message.chat.id,
+    text: `${remove ? 'Removed' : 'Added'} manual completion for ${escapeHtml(displayName(member))} on task #${tasks[0].message_id}.`,
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:manual-done`,
+    now,
+  });
+}
+
+async function findRepliesByLink(db, raw) {
+  const link = parseLink(raw);
+  if (!link) return [];
+  const exact = await db.all(
+    `SELECT DISTINCT r.* FROM links l
+     JOIN replies r ON r.chat_id = l.chat_id AND r.message_id = l.message_id
+     WHERE l.origin = 'reply' AND l.url = ? AND l.removed_at IS NULL`,
+    [link.url],
+  );
+  if (exact.length > 0) return exact;
+  if (!link.key) return [];
+  return db.all(
+    `SELECT DISTINCT r.* FROM links l
+     JOIN replies r ON r.chat_id = l.chat_id AND r.message_id = l.message_id
+     WHERE l.origin = 'reply' AND l.key = ? AND l.removed_at IS NULL`,
+    [link.key],
+  );
+}
+
+async function adminOverride(db, message, args, { now, settings }) {
+  const rows = await findRepliesByLink(db, args[0] ?? '');
+  const reason = args.slice(1).join(' ') || 'admin override';
+  if (rows.length === 0) {
+    await send(db, { chatId: message.chat.id, text: 'No reply uses that link.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:override-none`, now });
+    return;
+  }
+  if (rows.length > 1) {
+    const buttons = rows.slice(0, 10).map((row) => [{
+      text: `Override #${row.message_id}`,
+      callback_data: `o:${row.chat_id}:${row.message_id}`,
+    }]);
+    await send(db, {
+      chatId: message.chat.id, text: 'Which reply?', keyboard: keyboard(buttons),
+      dedupeKey: `cmd:${message.chat.id}:${message.message_id}:override-choice`, now,
+    });
+    return;
+  }
+  const reply = rows[0];
+  await addDuplicateOverride(db, {
+    replyChatId: reply.chat_id, replyMessageId: reply.message_id,
+    actorUserId: message.from.id, reason, now,
+  });
+  await reconcileReplyNotice(db, {
+    chatId: reply.chat_id, messageId: reply.message_id, settings, now,
+  });
+  await send(db, {
+    chatId: message.chat.id,
+    text: `Override saved for reply #${reply.message_id}.`,
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:override-done`, now,
+  });
+}
+
+async function adminDuplicates(db, message, { now }) {
+  const rows = await listOpenDuplicateNotices(db);
+  const lines = ['<b>Duplicate notices</b>'];
+  const buttons = [];
+  if (rows.length === 0) lines.push('None.');
+  for (const row of rows.slice(0, 10)) {
+    lines.push(
+      `#${row.reply_message_id} ${escapeHtml(NOTICE_STATUS_LABELS[row.status] ?? row.status)} — ${taskAnchor(row.reply_chat_id, row.reply_message_id, 0, 'reply')} — ${taskAnchor(row.reply_chat_id, row.reply_to_message_id, 0, 'task')}`,
+    );
+    buttons.push([{
+      text: `Override #${row.reply_message_id}`,
+      callback_data: `o:${row.reply_chat_id}:${row.reply_message_id}`,
+    }]);
+  }
+  await send(db, {
+    chatId: message.chat.id, text: lines.join('\n'), keyboard: keyboard(buttons),
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:duplicates`, now,
+  });
+}
+
+async function adminUnrecognised(db, message, { now }) {
+  const rows = await listUnrecognisedTasks(db);
+  const lines = ['<b>Unrecognised tasks</b>'];
+  const buttons = [];
+  if (rows.length === 0) lines.push('None.');
+  for (const row of rows.slice(0, 10)) {
+    lines.push(`${escapeHtml(row.army_name)} ${escapeHtml(utcLabel(row.posted_at))} — ${taskAnchor(row.chat_id, row.message_id, row.topic_id)}`);
+    buttons.push([{ text: `Void #${row.message_id}`, callback_data: `v:${row.chat_id}:${row.message_id}` }]);
+  }
+  await send(db, {
+    chatId: message.chat.id, text: lines.join('\n'), keyboard: keyboard(buttons),
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:unrecognised`, now,
+  });
+}
+
+async function adminUnclassified(db, message, { now }) {
+  const rows = await listUnclassifiedReplies(db);
+  const lines = ['<b>Replies with links we could not classify</b>'];
+  if (rows.length === 0) lines.push('None.');
+  for (const row of rows.slice(0, 20)) {
+    lines.push(`#${row.message_id} ${escapeHtml(utcLabel(row.posted_at))} — ${taskAnchor(row.chat_id, row.message_id, 0, 'reply')}`);
+  }
+  await send(db, {
+    chatId: message.chat.id, text: lines.join('\n'),
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:unclassified`, now,
+  });
+}
+
+async function adminSettings(db, message, { settings, now }) {
+  const screen = settingsScreen(settings);
+  await send(db, {
+    chatId: message.chat.id,
+    text: screen.text,
+    keyboard: screen.keyboard,
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:settings`,
+    now,
+  });
+}
+
+async function adminStatus(db, message, { now, telegram }) {
+  const stateRows = await db.all('SELECT key, value FROM bot_state');
+  const state = Object.fromEntries(stateRows.map((row) => [row.key, row.value]));
+  const counts = await countRows(db);
+  const outbox = await db.get('SELECT COUNT(*) AS count FROM outbox WHERE sent_at IS NULL');
+  let size = 0;
+  try {
+    size = await db.sizeBytes();
+    await db.run(
+      `INSERT INTO bot_state (key, value) VALUES ('db_size_bytes', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      [String(size)],
+    );
+  } catch {
+    size = Number(state.db_size_bytes ?? 0);
+  }
+  let webhook = 'not checked';
+  if (telegram?.call) {
+    try {
+      const info = await telegram.call('getWebhookInfo', {});
+      if (info.ok) {
+        const pending = Number(info.result?.pending_update_count ?? 0);
+        const lastError = Boolean(info.result?.last_error_date);
+        webhook = lastError ? `last error set, pending ${pending}` : `ok, pending ${pending}`;
+      } else {
+        webhook = `unavailable (${info.errorCode ?? 0})`;
+      }
+    } catch {
+      webhook = 'unavailable';
+    }
+  }
+  const mb = size / (1024 * 1024);
+  const percent = size / (500 * 1024 * 1024) * 100;
+  const warning = size >= 350 * 1024 * 1024;
+  if (warning) {
+    await db.run(
+      `INSERT INTO bot_state (key, value) VALUES ('storage_warned', 'true')
+       ON CONFLICT(key) DO UPDATE SET value = 'true'`,
+    );
+  } else {
+    await db.run(
+      `INSERT INTO bot_state (key, value) VALUES ('storage_warned', 'false')
+       ON CONFLICT(key) DO UPDATE SET value = 'false'`,
+    );
+  }
+  const lines = [
+    '<b>Status</b>',
+    `<pre>Last update: ${escapeHtml(state.last_update_at && state.last_update_at !== '0' ? utcLabel(Number(state.last_update_at)) : 'never')}
+Last cron: ${escapeHtml(state.last_cron_at && state.last_cron_at !== '0' ? utcLabel(Number(state.last_cron_at)) : 'never')}
+Tasks: ${counts.tasks}
+Replies: ${counts.replies}
+Members: ${counts.members}
+Memberships: ${counts.memberships}
+Open failed updates: ${counts.failed_updates}
+Unsent outbox: ${outbox.count}
+Webhook: ${escapeHtml(webhook)}
+Database: ${mb.toFixed(1)} MB of 500 MB (${percent.toFixed(1)}%)</pre>`,
+  ];
+  if (warning) lines.push('⚠️ Database is at or above 70% of the free 500 MB limit.');
+  await send(db, {
+    chatId: message.chat.id,
+    text: lines.join('\n'),
+    keyboard: [[{ text: 'Retry failed updates', callback_data: 'r:retry' }]],
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:status`,
+    now,
+  });
+}
+
+async function adminBackup(db, message, { now }) {
+  await enqueueOutbox(db, {
+    method: 'backup',
+    params: { chat_id: message.chat.id },
+    dedupeKey: `backup:cmd:${message.chat.id}:${message.message_id}`,
+    sendAfter: now,
+    now,
+  });
+  await send(db, {
+    chatId: message.chat.id,
+    text: 'Backup queued. It is sent by the next cron run, within a minute.',
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:backup`,
+    now,
+  });
+}
+
+async function adminRetry(db, message, { now, retryFailed }) {
+  let result;
+  try {
+    result = await retryFailed({ limit: 5 });
+  } catch {
+    result = { tried: 0, succeeded: 0, failed: 0 };
+  }
+  await send(db, {
+    chatId: message.chat.id,
+    text: `Retry: ${result.tried} tried, ${result.succeeded} recovered, ${result.failed} still failing.`,
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:retry`,
+    now,
+  });
+}
+
+async function adminMemberList(db, message, args, { now }) {
+  const page = Math.max(1, Number(args[0] ?? 1) || 1);
+  const members = await listMembers(db);
+  const slice = members.slice((page - 1) * 10, page * 10);
+  const lines = ['<b>Members</b>'];
+  const buttons = [];
+  if (slice.length === 0) lines.push('None.');
+  for (const member of slice) {
+    const linked = member.user_id === null ? 'unlinked' : `id ${member.user_id}`;
+    lines.push(
+      `${escapeHtml(displayName(member))} — ${escapeHtml(linked)} — ${escapeHtml(member.army_name ?? 'no Army')} — ${escapeHtml(member.active_from_day ?? '')}${member.active_to_day ? `..${escapeHtml(member.active_to_day)}` : ''}`,
+    );
+    buttons.push([{ text: `${displayName(member)}`.slice(0, 40), callback_data: `m:${member.id}` }]);
+  }
+  lines.push(`Page ${page}/${Math.max(1, Math.ceil(members.length / 10))}`);
+  await send(db, {
+    chatId: message.chat.id, text: lines.join('\n'), keyboard: keyboard(buttons),
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:members:${page}`, now,
+  });
+}
+
+async function adminMemberView(db, chatId, member, { now, settings }) {
+  const lines = [
+    `<b>${escapeHtml(displayName(member))}</b>`,
+    `<pre>id: ${member.user_id ?? 'unlinked'}
+Telegram: ${escapeHtml(member.username ?? '-')}
+X: ${escapeHtml(member.x_username ?? '-')}
+created: ${escapeHtml(utcLabel(member.created_at))}</pre>`,
+  ];
+  await send(db, {
+    chatId, text: lines.join('\n'),
+    keyboard: [
+      [{ text: 'Audit this month', callback_data: `a:${member.id}` }],
+      [{ text: 'Remove today', callback_data: `x:${member.id}` }, { text: 'Restore', callback_data: `z:${member.id}` }],
+    ],
+    dedupeKey: `member-view:${chatId}:${member.id}:${Math.floor(now / 60)}`,
+    now,
+  });
+}
+
+async function adminAddMember(db, message, parsed, { now }) {
+  const army = await resolveArmy(db, parsed.args[0]);
+  if (!army) {
+    await send(db, { chatId: message.chat.id, text: 'Use /addmember <Army> [join-day] on the first line, then one @username or id per line.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:add-bad`, now });
+    return;
+  }
+  const dateToken = parsed.args[1];
+  const joinDay = dateToken && /^\d{4}-\d{2}-\d{2}$/.test(dateToken) ? dateToken : utcDay(now);
+  const lines = parseMemberLines(parsed.body);
+  if (lines.length === 0) {
+    await send(db, { chatId: message.chat.id, text: 'No member lines after the first line.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:add-lines`, now });
+    return;
+  }
+  const capped = lines.slice(0, 8);
+  let added = 0;
+  for (const entry of capped) {
+    await addMember(db, {
+      userId: entry.userId,
+      username: entry.username,
+      xUsername: entry.xUsername,
+      armyId: army.id,
+      joinDay,
+      actorUserId: message.from.id,
+      now,
+    });
+    added += 1;
+  }
+  const rest = lines.length - capped.length;
+  await send(db, {
+    chatId: message.chat.id,
+    text: `Added or updated ${added} members in ${escapeHtml(army.name)} from ${escapeHtml(joinDay)}.${rest > 0 ? ` ${rest} more lines were not processed; send them in another command (max 8 per message).` : ''}`,
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:add-done`,
+    now,
+  });
+}
+
+async function adminRemove(db, message, args, { now, remove = false }) {
+  const member = await resolveMember(db, args[0]);
+  if (!member) {
+    await send(db, { chatId: message.chat.id, text: `Use /${remove ? 'remove' : 'restore'} @username|id [day].`, dedupeKey: `cmd:${message.chat.id}:${message.message_id}:member-bad`, now });
+    return;
+  }
+  if (remove) {
+    const day = args[1] && /^\d{4}-\d{2}-\d{2}$/.test(args[1]) ? args[1] : utcDay(now);
+    await removeMember(db, { memberId: member.id, day, actorUserId: message.from.id, now, reason: 'admin remove' });
+    await send(db, { chatId: message.chat.id, text: `Removed ${escapeHtml(displayName(member))} from ${escapeHtml(day)}.`, dedupeKey: `cmd:${message.chat.id}:${message.message_id}:removed`, now });
+  } else {
+    await restoreMember(db, { memberId: member.id, actorUserId: message.from.id, now, reason: 'admin restore' });
+    await send(db, { chatId: message.chat.id, text: `Restored ${escapeHtml(displayName(member))}.`, dedupeKey: `cmd:${message.chat.id}:${message.message_id}:restored`, now });
+  }
+}
+
+async function adminRelink(db, message, args, { now }) {
+  const member = await resolveMember(db, args[0]);
+  if (!member || !/^\d+$/.test(args[1] ?? '')) {
+    await send(db, { chatId: message.chat.id, text: 'Use /relink @username|id <new-telegram-id>.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:relink-bad`, now });
+    return;
+  }
+  try {
+    await relinkMember(db, {
+      memberId: member.id, userId: Number(args[1]), actorUserId: message.from.id,
+      now, reason: 'admin relink',
+    });
+    await send(db, { chatId: message.chat.id, text: `Relinked ${escapeHtml(displayName(member))}.`, dedupeKey: `cmd:${message.chat.id}:${message.message_id}:relinked`, now });
+  } catch {
+    await send(db, { chatId: message.chat.id, text: 'That id is already linked to another member.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:relink-taken`, now });
+  }
+}
+
+async function adminEdit(db, message, args, { now }) {
+  const member = await resolveMember(db, args[0]);
+  if (!member) {
+    await send(db, { chatId: message.chat.id, text: 'Use /editmember @username|id x <x-name> | army <Army> | join <day>.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:edit-bad`, now });
+    return;
+  }
+  const changed = [];
+  for (let index = 1; index < args.length; index += 2) {
+    const field = args[index]?.toLowerCase();
+    const value = args[index + 1];
+    if (!value) continue;
+    if (field === 'x') {
+      await editMember(db, { memberId: member.id, xUsername: value, actorUserId: message.from.id, now, reason: 'admin edit' });
+      changed.push('X username');
+    } else if (field === 'army') {
+      const army = await resolveArmy(db, value);
+      if (army) {
+        await moveMember(db, { memberId: member.id, armyId: army.id, day: utcDay(now), actorUserId: message.from.id, now, reason: 'admin edit' });
+        changed.push('Army');
+      }
+    } else if (field === 'join') {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+        const row = await db.get(
+          'SELECT * FROM memberships WHERE member_id = ? ORDER BY active_from_day DESC, id DESC LIMIT 1',
+          [member.id],
+        );
+        if (row) {
+          await backdateMembership(db, { membershipId: row.id, fromDay: value, actorUserId: message.from.id, now, reason: 'admin edit' });
+          changed.push('join day');
+        }
+      }
+    }
+  }
+  await send(db, {
+    chatId: message.chat.id,
+    text: changed.length ? `Updated ${changed.join(', ')} for ${escapeHtml(displayName(member))}.` : 'Nothing changed.',
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:edited`,
+    now,
+  });
+}
+
+async function adminErase(db, message, args, { now }) {
+  const member = await resolveMember(db, args[0]);
+  if (!member || args[1] !== 'confirm') {
+    await send(db, { chatId: message.chat.id, text: 'Use /erase @username|id confirm. It permanently deletes their member row, memberships, replies, links and notices.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:erase-bad`, now });
+    return;
+  }
+  await eraseMember(db, {
+    memberId: member.id, actorUserId: message.from.id, now, reason: 'admin erase request',
+  });
+  await send(db, {
+    chatId: message.chat.id, text: `Erased member ${member.id}. The audit entry has no username.`,
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:erased`, now,
+  });
+}
+
+async function adminTopics(db, message, { now }) {
+  const rows = await listArmyTopics(db);
+  const lines = ['<b>Topic mapping</b>'];
+  if (rows.length === 0) lines.push('None. Use /maptopic <topic-id> <Army>.');
+  for (const row of rows) lines.push(`${row.chat_id} topic ${row.topic_id} → ${escapeHtml(row.army_name)}`);
+  await send(db, { chatId: message.chat.id, text: lines.join('\n'), dedupeKey: `cmd:${message.chat.id}:${message.message_id}:topics`, now });
+}
+
+async function adminMapTopic(db, message, args, { now }) {
+  const topicId = Number(args[0]);
+  const army = await resolveArmy(db, args[1]);
+  const chatId = await supergroupChatId(db);
+  if (!Number.isSafeInteger(topicId) || !army || !chatId) {
+    await send(db, { chatId: message.chat.id, text: 'Use /maptopic <topic-id> <Army>. Set the supergroup id first.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:map-bad`, now });
+    return;
+  }
+  await mapArmyTopic(db, { chatId, topicId, armyId: army.id, actorUserId: message.from.id, now });
+  await send(db, { chatId: message.chat.id, text: `Topic ${topicId} is now ${escapeHtml(army.name)}.`, dedupeKey: `cmd:${message.chat.id}:${message.message_id}:mapped`, now });
+}
+
+async function adminSetters(db, message, args, { now }) {
+  const action = args[0]?.toLowerCase();
+  if (action === 'add' && /^\d+$/.test(args[1] ?? '')) {
+    await db.run(
+      'INSERT OR IGNORE INTO setters (user_id, added_by, added_at) VALUES (?, ?, ?)',
+      [Number(args[1]), message.from.id, now],
+    );
+    await appendAudit(db, { actorUserId: message.from.id, action: 'add_setter', targetType: 'setter', targetId: args[1], reason: null, at: now });
+    await send(db, { chatId: message.chat.id, text: 'Setter added.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:setter-add`, now });
+    return;
+  }
+  if (action === 'remove' && /^\d+$/.test(args[1] ?? '')) {
+    await db.run('DELETE FROM setters WHERE user_id = ?', [Number(args[1])]);
+    await appendAudit(db, { actorUserId: message.from.id, action: 'remove_setter', targetType: 'setter', targetId: args[1], reason: null, at: now });
+    await send(db, { chatId: message.chat.id, text: 'Setter removed.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:setter-rm`, now });
+    return;
+  }
+  const rows = await db.all('SELECT user_id FROM setters ORDER BY user_id');
+  const lines = ['<b>Setters</b>', ...rows.map((row) => String(row.user_id)), 'Use /setters add <id> or /setters remove <id>.'];
+  await send(db, { chatId: message.chat.id, text: lines.join('\n'), dedupeKey: `cmd:${message.chat.id}:${message.message_id}:setters`, now });
+}
+
+function adminHelp() {
+  return `<b>Admin</b>
+<pre>/members [page]
+/unlinked
+/addmember &lt;Army&gt; [join-day] + lines
+/member @user|id
+/remove @user|id [day]
+/restore @user|id
+/relink @user|id &lt;new id&gt;
+/editmember @user|id x &lt;x&gt; | army &lt;Army&gt; | join &lt;day&gt;
+/erase @user|id confirm
+/score &lt;Army&gt; [range] [page]
+/missed &lt;Army&gt; [70|85|90|custom] [range]
+/audit @user|id [range] [page]
+/tasks &lt;Army&gt; [today|week] [page]
+/void &lt;link&gt;   /undo &lt;link&gt;
+/complete @user|id &lt;task-link&gt; [reason]
+/uncomplete @user|id &lt;task-link&gt; [reason]
+/duplicates   /override &lt;reply-link&gt; [reason]
+/unrecognised   /unclassified
+/settings   /status   /backup   /retryfailed
+/topics   /maptopic &lt;topic&gt; &lt;Army&gt;   /setters</pre>`;
+}
+
+async function handleAdminCommand(db, message, parsed, ctx) {
+  const { args } = parsed;
+  switch (parsed.command) {
+    case 'admin':
+    case 'help':
+      await send(db, {
+        chatId: message.chat.id, text: adminHelp(),
+        dedupeKey: `cmd:${message.chat.id}:${message.message_id}:help`, now: ctx.now,
+      });
+      return true;
+    case 'members':
+      await adminMemberList(db, message, args, ctx);
+      return true;
+    case 'unlinked': {
+      const rows = await listUnlinkedMembers(db);
+      const lines = ['<b>Unlinked members</b>', ...(rows.length ? rows.map((row) => `@${escapeHtml(row.username ?? '')} — internal ${row.id}`) : ['None.'])];
+      await send(db, { chatId: message.chat.id, text: lines.join('\n'), dedupeKey: `cmd:${message.chat.id}:${message.message_id}:unlinked`, now: ctx.now });
+      return true;
+    }
+    case 'member': {
+      const member = await resolveMember(db, args[0]);
+      if (!member) {
+        await send(db, { chatId: message.chat.id, text: 'Use /member @username|id.', dedupeKey: `cmd:${message.chat.id}:${message.message_id}:member-missing`, now: ctx.now });
+      } else {
+        await adminMemberView(db, message.chat.id, member, ctx);
+      }
+      return true;
+    }
+    case 'addmember':
+      await adminAddMember(db, message, parsed, ctx);
+      return true;
+    case 'remove':
+    case 'restore':
+      await adminRemove(db, message, args, { ...ctx, remove: parsed.command === 'remove' });
+      return true;
+    case 'relink':
+      await adminRelink(db, message, args, ctx);
+      return true;
+    case 'editmember':
+      await adminEdit(db, message, args, ctx);
+      return true;
+    case 'erase':
+      await adminErase(db, message, args, ctx);
+      return true;
+    case 'score':
+      await adminScore(db, message, args, ctx);
+      return true;
+    case 'missed':
+      await adminMissed(db, message, args, ctx);
+      return true;
+    case 'audit':
+      await adminAudit(db, message, args, ctx);
+      return true;
+    case 'tasks':
+      await adminTasks(db, message, args, ctx);
+      return true;
+    case 'void':
+      await adminVoid(db, message, args, ctx);
+      return true;
+    case 'undo':
+      await adminUndo(db, message, args, ctx);
+      return true;
+    case 'complete':
+      await manualCompletion(db, message, args, { ...ctx, remove: false });
+      return true;
+    case 'uncomplete':
+      await manualCompletion(db, message, args, { ...ctx, remove: true });
+      return true;
+    case 'duplicates':
+      await adminDuplicates(db, message, ctx);
+      return true;
+    case 'override':
+      await adminOverride(db, message, args, ctx);
+      return true;
+    case 'unrecognised':
+      await adminUnrecognised(db, message, ctx);
+      return true;
+    case 'unclassified':
+      await adminUnclassified(db, message, ctx);
+      return true;
+    case 'settings':
+      await adminSettings(db, message, ctx);
+      return true;
+    case 'status':
+      await adminStatus(db, message, ctx);
+      return true;
+    case 'backup':
+      await adminBackup(db, message, ctx);
+      return true;
+    case 'retryfailed':
+      await adminRetry(db, message, ctx);
+      return true;
+    case 'topics':
+      await adminTopics(db, message, ctx);
+      return true;
+    case 'maptopic':
+      await adminMapTopic(db, message, args, ctx);
+      return true;
+    case 'setters':
+      await adminSetters(db, message, args, ctx);
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** Private-chat commands. Returns true when the message was handled. */
+export async function handlePrivateCommand(db, message, ctx) {
+  const from = message.from;
+  if (!from || typeof message.text !== 'string') return false;
+  const parsed = commandOf(message.text);
+  if (!parsed) return false;
+  const admin = isAdmin(from.id, ctx.adminIds);
+  const memberCommands = new Set(['start', 'score', 'month', 'myid', 'help']);
+  const adminCommands = new Set([
+    'admin', 'members', 'unlinked', 'member', 'addmember', 'remove', 'restore',
+    'relink', 'editmember', 'erase', 'missed', 'audit', 'tasks', 'void', 'undo',
+    'complete', 'uncomplete', 'duplicates', 'override', 'unrecognised', 'unclassified',
+    'settings', 'status', 'backup', 'retryfailed', 'topics', 'maptopic', 'setters',
+  ]);
+
+  if (parsed.command === 'start' || parsed.command === 'month') {
+    await memberHome(db, message, ctx);
+    return true;
+  }
+  if (parsed.command === 'myid') {
+    await send(db, {
+      chatId: message.chat.id,
+      text: `Your Telegram id is <code>${from.id}</code>.`,
+      dedupeKey: `cmd:${message.chat.id}:${message.message_id}:myid`,
+      now: ctx.now,
+    });
+    return true;
+  }
+  if (parsed.command === 'score') {
+    if (admin) {
+      const army = await resolveArmy(db, parsed.args[0]);
+      if (army) {
+        await adminScore(db, message, parsed.args, ctx);
+        return true;
+      }
+    }
+    await memberScoreRange(db, message, parsed.args[0], ctx);
+    return true;
+  }
+  if (parsed.command === 'help') {
+    if (admin) {
+      await send(db, {
+        chatId: message.chat.id, text: adminHelp(),
+        dedupeKey: `cmd:${message.chat.id}:${message.message_id}:help`, now: ctx.now,
+      });
+    } else {
+      await send(db, {
+        chatId: message.chat.id,
+        text: 'Commands: /start, /score [range], /myid.',
+        dedupeKey: `cmd:${message.chat.id}:${message.message_id}:mhelp`,
+        now: ctx.now,
+      });
+    }
+    return true;
+  }
+  if (!admin) {
+    if (memberCommands.has(parsed.command)) {
+      await memberHome(db, message, ctx);
+      return true;
+    }
+    return false;
+  }
+  if (!adminCommands.has(parsed.command) && parsed.command !== 'score') return false;
+  return handleAdminCommand(db, message, parsed, ctx);
+}
+
+/**
+ * "/task" in a tracked topic, replying to a setter's message. Adds a missed task.
+ * Setters and admins only.
+ */
+export async function handleGroupTaskCommand(db, message, ctx) {
+  if (typeof message.text !== 'string' || !/^\/task(?:@[A-Za-z0-9_]+)?(?:\s|$)/.test(message.text.trim())) {
+    return false;
+  }
+  const from = message.from;
+  if (!from) return false;
+  if (!isAdmin(from.id, ctx.adminIds)) {
+    const setter = await db.get('SELECT 1 AS ok FROM setters WHERE user_id = ?', [from.id]);
+    if (!setter) return true;
+  }
+  if (message.chat.id !== ctx.supergroupChatId) return false;
+
+  const reply = (text) => send(db, {
+    chatId: message.chat.id,
+    threadId: message.message_thread_id ?? 0,
+    replyTo: message.message_id,
+    text,
+    dedupeKey: `taskcmd:${message.chat.id}:${message.message_id}:${text.slice(0, 20).replace(/[^a-z0-9]/gi, '')}`,
+    now: ctx.now,
+  });
+
+  const target = message.reply_to_message;
+  if (!target) {
+    await reply('Reply to the setter message that was missed.');
+    return true;
+  }
+  if (target.sender_chat) {
+    await reply('That message has an anonymous sender, so it cannot be recorded.');
+    return true;
+  }
+  const targetFrom = target.from;
+  if (!targetFrom) {
+    await reply('That message has no identifiable sender.');
+    return true;
+  }
+  const setter = await db.get('SELECT 1 AS ok FROM setters WHERE user_id = ?', [targetFrom.id]);
+  if (!setter) {
+    await reply('That message is not from a setter.');
+    return true;
+  }
+  const topicId = target.message_thread_id ?? message.message_thread_id ?? 0;
+  const mapping = await db.get(
+    'SELECT army_id FROM army_topics WHERE chat_id = ? AND topic_id = ?',
+    [ctx.supergroupChatId, topicId],
+  );
+  if (!mapping) {
+    await reply('That message is not in a tracked Army topic.');
+    return true;
+  }
+  const existing = await db.get(
+    'SELECT * FROM tasks WHERE chat_id = ? AND message_id = ?',
+    [message.chat.id, target.message_id],
+  );
+  if (existing) {
+    await reply(`Already recorded as task #${target.message_id}.`);
+    return true;
+  }
+  const links = extractLinks(target);
+  if (links.length === 0) {
+    await reply('That message has no link, so it cannot be a task.');
+    return true;
+  }
+  const result = await storeTask(db, {
+    chatId: message.chat.id,
+    messageId: target.message_id,
+    topicId,
+    armyId: mapping.army_id,
+    setterId: targetFrom.id,
+    postedAt: target.date,
+    links,
+    editedAt: target.edit_date ?? null,
+    now: ctx.now,
+  });
+  await appendAudit(db, {
+    actorUserId: from.id,
+    action: 'add_task',
+    targetType: 'task',
+    targetId: `${message.chat.id}:${target.message_id}`,
+    reason: 'manual /task',
+    details: { army_id: mapping.army_id, type: result.type },
+    at: ctx.now,
+  });
+  const army = await db.get('SELECT name FROM armies WHERE id = ?', [mapping.army_id]);
+  await recordSetterReceipt(db, {
+    task: {
+      chatId: message.chat.id,
+      messageId: target.message_id,
+      type: result.type,
+      postedAt: target.date,
+    },
+    armyName: army?.name ?? 'unknown',
+    links,
+    setterId: targetFrom.id,
+    now: ctx.now,
+  });
+  await reply(`Recorded task #${target.message_id} for ${escapeHtml(army?.name ?? 'unknown')} Army.`);
+  return true;
+}
+
+async function editSettingsMessage(db, callback, key, value, ctx) {
+  const settings = await currentSettings(db);
+  const screen = settingsScreen(settings);
+  const chatId = callback.message?.chat?.id;
+  const messageId = callback.message?.message_id;
+  if (!chatId || !messageId) return;
+  await enqueueOutbox(db, {
+    method: 'editMessageText',
+    params: {
+      chat_id: chatId,
+      message_id: messageId,
+      text: screen.text,
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: screen.keyboard },
+    },
+    dedupeKey: `settings-edit:${callback.id}`,
+    sendAfter: ctx.now,
+    now: ctx.now,
+  });
+}
+
+/** Handle one callback_query. Every admin action re-checks the clicker. */
+export async function handleCallback(db, callback, ctx) {
+  const userId = callback.from?.id;
+  const data = String(callback.data ?? '');
+  if (!isAdmin(userId, ctx.adminIds)) {
+    await answerCallback(db, callback.id, 'Not available.', ctx.now);
+    return;
+  }
+  const [action, ...parts] = data.split(':');
+  const chatId = callback.message?.chat?.id;
+
+  if (action === 's') {
+    const key = SHORT_TO_SETTING[parts[0]];
+    const value = parts[1];
+    if (!key) {
+      await answerCallback(db, callback.id, 'Unknown setting.', ctx.now);
+      return;
+    }
+    try {
+      await writeSetting(db, key, value);
+    } catch {
+      await answerCallback(db, callback.id, 'Invalid value.', ctx.now);
+      return;
+    }
+    await appendAudit(db, {
+      actorUserId: userId, action: 'change_setting', targetType: 'setting',
+      targetId: key, reason: null, details: { value }, at: ctx.now,
+    });
+    await editSettingsMessage(db, callback, key, value, ctx);
+    await answerCallback(db, callback.id, `${key} = ${value}`, ctx.now);
+    return;
+  }
+
+  if (action === 'v' || action === 'u') {
+    const taskChat = Number(parts[0]);
+    const taskMessage = Number(parts[1]);
+    const task = await db.get('SELECT * FROM tasks WHERE chat_id = ? AND message_id = ?', [taskChat, taskMessage]);
+    if (!task) {
+      await answerCallback(db, callback.id, 'Task not found.', ctx.now);
+      return;
+    }
+    if (action === 'v' && task.voided_at === null) {
+      await voidTask(db, {
+        chatId: taskChat, messageId: taskMessage, actorUserId: userId,
+        reason: 'button void', now: ctx.now,
+      });
+      await answerCallback(db, callback.id, 'Voided.', ctx.now);
+    } else if (action === 'u' && task.voided_at !== null) {
+      await undoVoidTask(db, {
+        chatId: taskChat, messageId: taskMessage, actorUserId: userId,
+        reason: 'button undo', now: ctx.now,
+      });
+      await answerCallback(db, callback.id, 'Undone.', ctx.now);
+    } else {
+      await answerCallback(db, callback.id, 'No change.', ctx.now);
+    }
+    await reconcileNoticesForTask(db, {
+      task: { chat_id: taskChat, message_id: taskMessage }, settings: ctx.settings, now: ctx.now,
+    });
+    return;
+  }
+
+  if (action === 'o') {
+    const replyChat = Number(parts[0]);
+    const replyMessage = Number(parts[1]);
+    await addDuplicateOverride(db, {
+      replyChatId: replyChat, replyMessageId: replyMessage, actorUserId: userId,
+      reason: 'button override', now: ctx.now,
+    });
+    await reconcileReplyNotice(db, {
+      chatId: replyChat, messageId: replyMessage, settings: ctx.settings, now: ctx.now,
+    });
+    await answerCallback(db, callback.id, 'Override saved.', ctx.now);
+    return;
+  }
+
+  if (action === 'm') {
+    const member = await findMemberById(db, Number(parts[0]));
+    if (member && chatId) await adminMemberView(db, chatId, member, ctx);
+    await answerCallback(db, callback.id, member ? 'Member.' : 'Not found.', ctx.now);
+    return;
+  }
+
+  if (action === 'a') {
+    const member = await findMemberById(db, Number(parts[0]));
+    if (member && chatId) {
+      const range = parseRange('this month', ctx.now);
+      const rows = await getMemberAudit(db, {
+        memberId: member.id, startDay: range.startDay, endDayExclusive: range.endDayExclusive,
+        settings: ctx.settings,
+      });
+      await send(db, {
+        chatId, text: auditText(member, rows, range, 1),
+        dedupeKey: `audit-cb:${chatId}:${member.id}:${range.label}`, now: ctx.now,
+      });
+    }
+    await answerCallback(db, callback.id, 'Audit.', ctx.now);
+    return;
+  }
+
+  if (action === 'x' || action === 'z') {
+    const member = await findMemberById(db, Number(parts[0]));
+    if (member) {
+      if (action === 'x') {
+        await removeMember(db, {
+          memberId: member.id, day: utcDay(ctx.now), actorUserId: userId,
+          now: ctx.now, reason: 'button remove',
+        });
+        await answerCallback(db, callback.id, 'Removed today.', ctx.now);
+      } else {
+        await restoreMember(db, {
+          memberId: member.id, actorUserId: userId, now: ctx.now, reason: 'button restore',
+        });
+        await answerCallback(db, callback.id, 'Restored.', ctx.now);
+      }
+    } else {
+      await answerCallback(db, callback.id, 'Not found.', ctx.now);
+    }
+    return;
+  }
+
+  if (action === 'c' || action === 'n') {
+    const taskChat = Number(parts[0]);
+    const taskMessage = Number(parts[1]);
+    const member = await findMemberById(db, Number(parts[2]));
+    if (!member) {
+      await answerCallback(db, callback.id, 'Member not found.', ctx.now);
+      return;
+    }
+    if (action === 'c') {
+      await addManualCompletion(db, {
+        taskChatId: taskChat, taskMessageId: taskMessage, memberId: member.id,
+        actorUserId: userId, reason: 'button manual completion', now: ctx.now,
+      });
+      await answerCallback(db, callback.id, 'Completion added.', ctx.now);
+    } else {
+      await removeManualCompletion(db, {
+        taskChatId: taskChat, taskMessageId: taskMessage, memberId: member.id,
+        actorUserId: userId, reason: 'button manual remove', now: ctx.now,
+      });
+      await answerCallback(db, callback.id, 'Completion removed.', ctx.now);
+    }
+    return;
+  }
+
+  if (action === 'r' && parts[0] === 'retry') {
+    let result;
+    try {
+      result = await ctx.retryFailed({ limit: 5 });
+    } catch {
+      result = { tried: 0, succeeded: 0, failed: 0 };
+    }
+    await answerCallback(db, callback.id, `${result.succeeded}/${result.tried} recovered.`, ctx.now);
+    return;
+  }
+
+  await answerCallback(db, callback.id, 'Unknown action.', ctx.now);
+}
+
+export { memberHome, adminStatus, settingsScreen };

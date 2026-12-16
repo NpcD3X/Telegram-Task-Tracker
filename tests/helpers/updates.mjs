@@ -36,6 +36,7 @@ export function messageUpdate({
   senderChat = null,
   isBot = false,
   forwardFrom = null,
+  leftMemberId = null,
 } = {}) {
   const message = {
     message_id: messageId,
@@ -72,6 +73,7 @@ export function messageUpdate({
     };
   }
   if (senderChat) message.sender_chat = senderChat;
+  if (leftMemberId !== null) message.left_chat_member = { id: leftMemberId, is_bot: false, first_name: 'Synthetic' };
   if (forwardFrom) message.forward_origin = { type: 'user', sender_user: { id: forwardFrom } };
   if (editDate !== null) message.edit_date = editDate;
   return {
