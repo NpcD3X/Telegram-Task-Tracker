@@ -470,6 +470,24 @@ test('task completion is detected for notice suppression, and voiding clears it'
   }
 });
 
+test('a non-member reply does not mark a task completed for notice suppression', async () => {
+  const world = await makeWorld({
+    members: [{ username: 'user_a', userId: 1001, joinDay: '2026-06-01' }],
+    tasks: [{ messageId: 1, links: links('https://x.com/setter/status/1') }],
+    replies: [
+      { messageId: 20, replyTo: 1, userId: 9999, time: '10:00:00', links: links('https://x.com/stranger/status/500') },
+    ],
+  });
+  try {
+    assert.equal(await taskCompletedByAnyone(world.adapter, {
+      chatId: CHAT, messageId: 1, settings: world.settings,
+    }), false);
+    assert.equal((await counts(world, 'user_a')).counted, 0);
+  } finally {
+    world.close();
+  }
+});
+
 test('manual completion adds and removes a count without using links', async () => {
   const world = await makeWorld({
     members: [{ username: 'bob', userId: 1001, joinDay: '2026-06-01' }],

@@ -481,7 +481,11 @@ export async function taskCompletedByAnyone(db, { chatId, messageId, settings })
        AND (
          EXISTS (
            SELECT 1 FROM replies r
+           JOIN members m ON m.user_id = r.sender_user_id
+           JOIN memberships ms ON ms.member_id = m.id AND ms.army_id = t.army_id
            WHERE r.chat_id = t.chat_id AND r.reply_to_message_id = t.message_id
+             AND ms.active_from_day <= t.posted_day
+             AND (ms.active_to_day IS NULL OR ms.active_to_day > t.posted_day)
              AND NOT EXISTS (
                SELECT 1 FROM reply_exclusions x
                WHERE x.chat_id = r.chat_id AND x.message_id = r.message_id
@@ -497,8 +501,12 @@ export async function taskCompletedByAnyone(db, { chatId, messageId, settings })
          )
          OR EXISTS (
            SELECT 1 FROM manual_completions mc
+           JOIN members m ON m.id = mc.member_id
+           JOIN memberships ms ON ms.member_id = m.id AND ms.army_id = t.army_id
            WHERE mc.task_chat_id = t.chat_id AND mc.task_message_id = t.message_id
              AND mc.removed_at IS NULL
+             AND ms.active_from_day <= t.posted_day
+             AND (ms.active_to_day IS NULL OR ms.active_to_day > t.posted_day)
          )
        )
      LIMIT 1`,
