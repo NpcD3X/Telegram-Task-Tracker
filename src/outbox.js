@@ -1,0 +1,164 @@
+// Outbox: every outgoing message is queued and drained by the cron.
+//
+// A row is never deleted because of a send error. 429 Retry-After is obeyed, a
+// permanent error keeps a backoff and stays visible to /status, and notices are
+// only marked sent after Telegram accepted them.
+
+export async function enqueueOutbox(db, {
+  method = 'sendMessage',
+  params,
+  dedupeKey = null,
+  noticeReplyChatId = null,
+  noticeReplyMessageId = null,
+  noticeKind = null,
+  sendAfter,
+  now,
+}) {
+  const result = await db.run(
+    `INSERT INTO outbox
+      (method, params_json, dedupe_key, notice_reply_chat_id, notice_reply_message_id,
+       notice_kind, send_after, attempts, last_error, sent_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?)
+     ON CONFLICT(dedupe_key) DO NOTHING`,
+    [
+      method,
+      JSON.stringify(params),
+      dedupeKey,
+      noticeReplyChatId,
+      noticeReplyMessageId,
+      noticeKind,
+      sendAfter ?? now,
+      now,
+    ],
+  );
+  return result.changes > 0;
+}
+
+/** Queue the same text to every admin, with a per-admin dedupe key. */
+export async function enqueueAdminMessages(db, adminIds, text, {
+  dedupePrefix, now, parseMode = 'HTML',
+}) {
+  let queued = 0;
+  for (const adminId of adminIds) {
+    const inserted = await enqueueOutbox(db, {
+      method: 'sendMessage',
+      params: { chat_id: adminId, text, parse_mode: parseMode },
+      dedupeKey: `${dedupePrefix}:${adminId}`,
+      sendAfter: now,
+      now,
+    });
+    if (inserted) queued += 1;
+  }
+  return queued;
+}
+
+export async function countUnsentOutbox(db) {
+  const row = await db.get('SELECT COUNT(*) AS count FROM outbox WHERE sent_at IS NULL');
+  return Number(row?.count ?? 0);
+}
+
+function retryAfterSeconds(response, attempts) {
+  if (response.errorCode === 429) {
+    return Math.max(1, Number(response.retryAfter ?? 60));
+  }
+  if (response.errorCode === 403 || response.missingToken) return 3600;
+  return Math.min(3600, 30 * 2 ** Math.min(attempts, 6));
+}
+
+/**
+ * Send due outbox rows in order. `sleep` is injectable so tests do not wait.
+ * Returns {sent, failed, retried}.
+ */
+export async function drainOutbox(db, {
+  telegram,
+  now,
+  budget = 15,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+}) {
+  const rows = await db.all(
+    `SELECT * FROM outbox
+     WHERE sent_at IS NULL AND send_after <= ?
+     ORDER BY send_after, id
+     LIMIT ?`,
+    [now, budget],
+  );
+  let sent = 0;
+  let failed = 0;
+  let retried = 0;
+
+  for (let index = 0; index < rows.length; index += 1) {
+    if (index > 0) await sleep(1000);
+    const row = rows[index];
+    let params;
+    try {
+      params = JSON.parse(row.params_json);
+    } catch {
+      await db.run(
+        `UPDATE outbox SET attempts = attempts + 1, last_error = 'bad_payload',
+                           send_after = ? WHERE id = ?`,
+        [now + 3600, row.id],
+      );
+      failed += 1;
+      continue;
+    }
+
+    let response;
+    try {
+      response = await telegram.call(row.method, params);
+    } catch {
+      await db.run(
+        `UPDATE outbox SET attempts = attempts + 1, last_error = 'network',
+                           send_after = ? WHERE id = ?`,
+        [now + 60, row.id],
+      );
+      retried += 1;
+      continue;
+    }
+
+    if (response.ok) {
+      await db.run(
+        `UPDATE outbox SET attempts = attempts + 1, last_error = NULL, sent_at = ?
+         WHERE id = ?`,
+        [now, row.id],
+      );
+      sent += 1;
+      if (row.notice_reply_chat_id !== null && row.notice_reply_message_id !== null) {
+        const noticeMessageId = Number(response.result?.message_id ?? 0) || null;
+        if (row.method === 'sendMessage') {
+          await db.run(
+            `UPDATE notices
+             SET notice_chat_id = ?, notice_message_id = ?, status = COALESCE(?, status),
+                 updated_at = ?
+             WHERE reply_chat_id = ? AND reply_message_id = ?`,
+            [
+              Number(response.result?.chat?.id ?? params.chat_id ?? 0) || null,
+              noticeMessageId,
+              row.notice_kind,
+              now,
+              row.notice_reply_chat_id,
+              row.notice_reply_message_id,
+            ],
+          );
+        } else {
+          await db.run(
+            `UPDATE notices
+             SET status = COALESCE(?, status), updated_at = ?
+             WHERE reply_chat_id = ? AND reply_message_id = ?`,
+            [row.notice_kind, now, row.notice_reply_chat_id, row.notice_reply_message_id],
+          );
+        }
+      }
+      continue;
+    }
+
+    const attempts = Number(row.attempts ?? 0) + 1;
+    const wait = retryAfterSeconds(response, attempts);
+    await db.run(
+      `UPDATE outbox SET attempts = ?, last_error = ?, send_after = ? WHERE id = ?`,
+      [attempts, String(response.errorCode ?? 0), now + wait, row.id],
+    );
+    retried += 1;
+    if (response.errorCode === 429) break;
+  }
+  return { sent, failed, retried };
+}
