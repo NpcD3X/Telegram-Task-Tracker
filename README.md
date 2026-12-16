@@ -279,6 +279,7 @@ In a private chat with the bot, as an admin:
 | Command | What it does |
 | --- | --- |
 | `/start` | This month's score, X/CHAT split and outstanding tasks with links |
+| `/outstanding 2026-06 2` | Outstanding tasks for a month/range, page 2 |
 | `/score 2026-06` | The same for a month |
 | `/score 2026-06-01..2026-06-30` | The same for a range |
 | `/score 2026-06-15` | A single UTC day |

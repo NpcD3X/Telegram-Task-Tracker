@@ -21,7 +21,7 @@ the real SQL on `node:sqlite`; no database is mocked.
 | Failures and retry | `tests/webhook-request.test.mjs`: invalid JSON, internal error, retry, idempotent replay, outbox errors |
 | Storage and read budget | `tests/performance.test.mjs`: score, audit, unrecognised/unclassified, URL and purge plans |
 | Member matching | `tests/members.test.mjs`; `tests/webhook.test.mjs`: "member linking happens..." |
-| Bot behaviour and buttons | `tests/commands.test.mjs`: member home, admin screens, non-admin rejection, settings, void, manual, `/task`, status, backup, cron, outbox, callback sizes |
+| Bot behaviour and buttons | `tests/commands.test.mjs`: member home, `/outstanding` pages, admin screens, non-admin rejection, settings, void, manual, `/task`, status, backup, cron, outbox, callback sizes |
 | Platform, webhook secret, idempotency | `tests/webhook-request.test.mjs` (secret, non-POST, duplicate updates); `tests/scaffold.test.mjs` (Node 22 SQLite, zero dependencies) |
 | Security, admin-only | `tests/commands.test.mjs`: "non-admins cannot reach admin screens or callbacks"; `tests/webhook-request.test.mjs`: "the webhook rejects a wrong or missing secret" |
 | Parallel-run tools | `tests/importer.test.mjs`: import, verifier, parse lines |
