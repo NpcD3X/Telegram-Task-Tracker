@@ -107,9 +107,9 @@ const DISCORD_CASES = [
   ['https://discord.com/channels/1/2/3?x=1', 'discord_message', 'dc:1:2:3'],
   ['https://discord.com/channels/1/2', 'discord_other', null],
   ['https://discord.com/channels/@me/2/3', 'discord_other', null],
-  ['https://discord.com/invite/abc', 'discord_invite', null],
+  ['https://discord.com/invite/abc', 'other', null],
   ['https://discord.gg/abc', 'discord_invite', null],
-  ['https://discord.com/other', 'discord_other', null],
+  ['https://discord.com/other', 'other', null],
 ];
 
 const SHORT_CASES = [

@@ -191,10 +191,10 @@ function discordLink(url) {
   if (!DISCORD_MESSAGE_HOSTS.has(host)) return null;
 
   const segments = url.pathname.split('/').filter(Boolean).map(decode);
-  if (segments[0] === 'invite' && segments[1]) {
-    return { kind: 'discord_invite', key: null };
+  if (segments[0] !== 'channels') {
+    return { kind: 'other', key: null };
   }
-  if (segments[0] !== 'channels' || segments.length < 3) {
+  if (segments.length < 3) {
     return { kind: 'discord_other', key: null };
   }
   const guild = normaliseDigits(segments[1]);
