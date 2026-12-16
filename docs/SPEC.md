@@ -39,6 +39,11 @@ Implementation notes:
   edited non-task message that now has a link and a setter becomes a task.
 - Task messages are stored with the chat id, message id, topic id, setter id, time,
   links and type. No message text is stored.
+- If a setter's message is both a candidate task and a reply to a task, the task
+  reading wins. Setter posts are announcements, not completions.
+- Message links for a private supergroup use `https://t.me/c/<internal id>/...`.
+  The exact forum-topic form of that link is **not verified**; members of the group
+  can open it either way.
 
 ## 2. Host matching
 
