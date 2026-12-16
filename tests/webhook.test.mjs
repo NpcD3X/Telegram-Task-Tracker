@@ -625,6 +625,75 @@ test('a voided task does not count and an undo restores it, through updates and 
   }
 });
 
+test('a member who left triggers an admin warning with a remove button', async () => {
+  const world = await makeWorld({
+    members: [{ username: 'user_a', userId: 1001, joinDay: '2026-06-01' }],
+  });
+  try {
+    await prepareSupergroup(world);
+    await deliver(world, messageUpdate({
+      messageId: 950, fromId: 500, username: null,
+      text: '', leftMemberId: 1001,
+    }));
+    const queued = await world.adapter.get(
+      "SELECT * FROM outbox WHERE dedupe_key LIKE 'left-member:%'",
+    );
+    assert.ok(queued);
+    const params = JSON.parse(queued.params_json);
+    assert.match(params.text, /left the group/);
+    assert.match(params.reply_markup.inline_keyboard[0][0].callback_data, /^x:/);
+    assert.equal((await world.adapter.get('SELECT COUNT(*) AS count FROM tasks')).count, 0);
+  } finally {
+    world.close();
+  }
+});
+
+test('a reply edit that removes the earlier use edits another member notice', async () => {
+  const world = await makeWorld({
+    members: [
+      { username: 'user_a', userId: 1001, joinDay: '2026-06-01' },
+      { username: 'user_b', userId: 1002, joinDay: '2026-06-01' },
+    ],
+  });
+  try {
+    await prepareSupergroup(world);
+    await deliver(world, messageUpdate({
+      messageId: 960, fromId: SETTER_ID, text: 'https://x.com/setter/status/10',
+    }));
+    await deliver(world, messageUpdate({
+      messageId: 961, fromId: SETTER_ID, text: 'https://x.com/setter/status/20',
+    }));
+    await deliver(world, messageUpdate({
+      messageId: 962, fromId: 1001, replyTo: 960,
+      text: 'https://x.com/user_a/status/500', date: telegramDate('2026-06-01', '11:00:00'),
+    }));
+    await deliver(world, messageUpdate({
+      messageId: 963, fromId: 1002, replyTo: 961,
+      text: 'https://x.com/user_b/status/500', date: telegramDate('2026-06-01', '11:01:00'),
+    }));
+    const telegram = fakeTelegram();
+    await drainOutbox(world.adapter, {
+      telegram, now: telegramDate('2026-06-01', '12:00:00'), budget: 20, sleep: async () => {},
+    });
+    assert.equal((await world.adapter.get(
+      'SELECT status FROM notices WHERE reply_message_id = 963',
+    )).status, 'duplicate');
+
+    await deliver(world, messageUpdate({
+      messageId: 962, fromId: 1001, replyTo: 960, text: 'done without a link',
+      date: telegramDate('2026-06-01', '11:00:00'),
+      editDate: telegramDate('2026-06-01', '12:05:00'),
+    }));
+    const edit = await world.adapter.get(
+      "SELECT * FROM outbox WHERE method = 'editMessageText' AND sent_at IS NULL",
+    );
+    assert.ok(edit);
+    assert.equal(JSON.parse(edit.params_json).text, COUNTED_NOTICE_TEXT);
+  } finally {
+    world.close();
+  }
+});
+
 test('a task for an Army with no eligible member still records and receipts', async () => {
   const world = await makeWorld({ members: [] });
   try {
