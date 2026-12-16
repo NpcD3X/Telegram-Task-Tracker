@@ -1,0 +1,21 @@
+# Cloudflare Worker configuration.
+#
+# This file deliberately contains placeholders only. No account id, database id,
+# bot token, webhook secret or admin id belongs in the repository.
+#
+# Replace the placeholders after creating your own D1 database and before the
+# first deploy. ADMIN_IDS, TELEGRAM_BOT_TOKEN and TELEGRAM_WEBHOOK_SECRET are
+# Worker secrets, set with `wrangler secret put` and never written here.
+
+name = "telegram-task-tracker"
+main = "src/index.js"
+compatibility_date = "2026-12-16"
+
+[triggers]
+# One cron trigger, every minute. The dispatcher decides what to run.
+crons = ["* * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "telegram-task-tracker"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
