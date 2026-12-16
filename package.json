@@ -1,0 +1,14 @@
+{
+  "name": "telegram-task-tracker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Telegram ambassador task tracker for Cloudflare Workers and D1",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test --test-reporter=spec tests/*.test.mjs"
+  }
+}
