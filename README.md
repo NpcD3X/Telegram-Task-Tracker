@@ -441,6 +441,7 @@ Docs:
 - [docs/SPEC.md](docs/SPEC.md) — the rules and implementation decisions
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md) — free-plan limits and query plans
 - [docs/PARALLEL-RUN.md](docs/PARALLEL-RUN.md) — month-long comparison
+- [docs/TEST-MAP.md](docs/TEST-MAP.md) — every rule and setting to its test
 
 ## Licence
 
