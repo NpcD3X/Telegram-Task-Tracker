@@ -32,9 +32,12 @@ slower than Telegram's published 30 messages/second bot-wide limit.
   reads only that month's task rows.
 - `memberships` has `idx_memberships_army_day` and `idx_memberships_member`. A score
   table probes only memberships overlapping the range.
-- `links` has `idx_links_key_time (key, link_time, message_id, chat_id)` and
-  `idx_links_message`. The duplicate test is an indexed `NOT EXISTS` on the key, so
-  it does not scan all history.
+- `links` has `idx_links_key_time (key, link_time, message_id, chat_id)`,
+  `idx_links_message`, `idx_links_url` and `idx_links_kind`. The duplicate test is
+  an indexed `NOT EXISTS` on the key, so it does not scan all history.
+- Admin flag lists use `idx_tasks_type` for unrecognised tasks and `idx_links_kind`
+  for replies with only unknown hosts. The purge uses `idx_replies_posted`.
+- A pasted link search uses `idx_links_url` or `idx_links_key_time`.
 - `replies` has `idx_replies_target (chat_id, reply_to_message_id, sender_user_id)`,
   so a task/member probe does not scan replies.
 - Dedupe is computed at query time. No first-use table is maintained by writes, so
@@ -81,9 +84,18 @@ task. Row counts are D1 `rows_read`, which counts rows scanned, not rows returne
 | One member audit | 5,000–30,000 | one member × ~300 tasks plus reply/link probes |
 | Duplicate notices list | under 5,000 | 100 notices plus their reply and link probes |
 | Tasks today / this week | under 5,000 | one Army-day or week of tasks |
-| `/status` | under 1,000 | counts and state reads |
+| `/status` | one count pass over the main tables | counts are the point of the screen; state reads are tiny |
 | Cron outbox drain | under 10,000 | at most a small send budget plus D1 meta |
+| Unrecognised tasks list | under 2,000 | `idx_tasks_type` and the Army join |
+| Unclassified replies list | under 2,000 | `idx_links_kind` and reply rows |
+| Member list page | under 500 | member rows plus one indexed latest-membership probe |
 | Daily digest | under 1,000 | yesterday's tasks per Army |
+| Backup | one pass over every table | deliberate full export, admin only |
+
+`/status` is the one screen that deliberately counts whole tables. A `COUNT(*)` is
+  the point of the screen; it is a single admin command, not a per-message path, and
+  its estimates are included above. Scoring, audit, tasks and list screens never
+  scan all history.
 
 A member who calls `/start` a few times a day is cheap. Even 100 member calls
 (about 1.5 million rows) and 20 admin score screens at the high estimate

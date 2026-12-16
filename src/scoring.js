@@ -507,32 +507,41 @@ export async function taskCompletedByAnyone(db, { chatId, messageId, settings })
   return Boolean(row);
 }
 
+export function unrecognisedTasksQuery() {
+  return {
+    sql: `SELECT t.*, a.name AS army_name
+          FROM tasks t JOIN armies a ON a.id = t.army_id
+          WHERE t.type = 'unrecognised' AND t.voided_at IS NULL
+          ORDER BY t.posted_at DESC, t.message_id DESC
+          LIMIT 100`,
+    params: [],
+  };
+}
+
 export async function listUnrecognisedTasks(db) {
-  return db.all(
-    `SELECT t.*, a.name AS army_name
-     FROM tasks t JOIN armies a ON a.id = t.army_id
-     WHERE t.type = 'unrecognised' AND t.voided_at IS NULL
-     ORDER BY t.posted_at DESC, t.message_id DESC
-     LIMIT 100`,
-  );
+  const { sql, params } = unrecognisedTasksQuery();
+  return db.all(sql, params);
+}
+
+export function unclassifiedRepliesQuery() {
+  return {
+    sql: `SELECT DISTINCT r.* FROM links l
+          JOIN replies r ON r.chat_id = l.chat_id AND r.message_id = l.message_id
+          WHERE l.origin = 'reply' AND l.removed_at IS NULL AND l.kind = 'other'
+            AND NOT EXISTS (
+              SELECT 1 FROM links k
+              WHERE k.chat_id = l.chat_id AND k.message_id = l.message_id
+                AND k.origin = 'reply' AND k.removed_at IS NULL AND k.key IS NOT NULL
+            )
+          ORDER BY r.posted_at DESC, r.message_id DESC
+          LIMIT 100`,
+    params: [],
+  };
 }
 
 export async function listUnclassifiedReplies(db) {
-  return db.all(
-    `SELECT r.* FROM replies r
-     WHERE EXISTS (
-       SELECT 1 FROM links l
-       WHERE l.chat_id = r.chat_id AND l.message_id = r.message_id
-         AND l.origin = 'reply' AND l.removed_at IS NULL AND l.kind = 'other'
-     )
-     AND NOT EXISTS (
-       SELECT 1 FROM links l
-       WHERE l.chat_id = r.chat_id AND l.message_id = r.message_id
-         AND l.origin = 'reply' AND l.removed_at IS NULL AND l.key IS NOT NULL
-     )
-     ORDER BY r.posted_at DESC, r.message_id DESC
-     LIMIT 100`,
-  );
+  const { sql, params } = unclassifiedRepliesQuery();
+  return db.all(sql, params);
 }
 
 export async function findTasksByPastedLink(db, raw) {

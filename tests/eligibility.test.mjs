@@ -96,6 +96,36 @@ test('an Army move keeps past tasks in the old Army', async () => {
   }
 });
 
+test('a move on the join day still closes one row and opens another', async () => {
+  const world = await makeWorld({
+    members: [{ username: 'bob', userId: 1001, joinDay: '2026-06-01', armyId: 1 }],
+    tasks: [
+      { messageId: 1, armyId: 1, day: '2026-06-01', links: links('https://x.com/setter/status/1') },
+      { messageId: 2, armyId: 2, day: '2026-06-01', links: links('https://x.com/setter/status/2') },
+    ],
+  });
+  try {
+    const memberId = world.memberId('bob');
+    await moveMember(world.adapter, {
+      memberId, armyId: 2, day: '2026-06-01', actorUserId: 1, now: ts('2026-06-01', '12:00:00'),
+    });
+    const rows = await world.adapter.all(
+      'SELECT * FROM memberships WHERE member_id = ? ORDER BY active_from_day, id',
+      [memberId],
+    );
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].army_id, 1);
+    assert.equal(rows[0].active_to_day, '2026-06-01');
+    assert.equal(rows[1].army_id, 2);
+    assert.equal(rows[1].active_from_day, '2026-06-01');
+    assert.equal((await score(world, memberId)).eligible, 1);
+    const armyTwo = await getScoreRows(world.adapter, { armyId: 2, ...JUNE, settings: world.settings });
+    assert.equal(armyTwo[0].eligible, 1);
+  } finally {
+    world.close();
+  }
+});
+
 test('re-adding opens a new membership row after the gap', async () => {
   const world = await makeWorld({
     members: [{ username: 'bob', userId: 1001, joinDay: '2026-06-01' }],

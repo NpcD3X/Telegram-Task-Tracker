@@ -178,14 +178,6 @@ export async function moveMember(db, {
     [memberId, day, day],
   );
   if (row && row.army_id === armyId) return row;
-  if (row && row.active_from_day === day) {
-    await db.run('UPDATE memberships SET army_id = ? WHERE id = ?', [armyId, row.id]);
-    await appendAudit(db, {
-      actorUserId, action: 'move_member', targetType: 'member', targetId: memberId,
-      reason, details: { from_army: row.army_id, to_army: armyId, day }, at: now,
-    });
-    return { ...row, army_id: armyId };
-  }
   if (row) {
     await db.run('UPDATE memberships SET active_to_day = ? WHERE id = ?', [day, row.id]);
     const result = await db.run(

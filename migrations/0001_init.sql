@@ -115,6 +115,7 @@ CREATE TABLE tasks (
 
 CREATE INDEX idx_tasks_army_day ON tasks(army_id, posted_day, chat_id, message_id);
 CREATE INDEX idx_tasks_day ON tasks(posted_day, chat_id, message_id);
+CREATE INDEX idx_tasks_type ON tasks(type, posted_at);
 
 CREATE TABLE replies (
   chat_id INTEGER NOT NULL,
@@ -130,6 +131,7 @@ CREATE TABLE replies (
 CREATE INDEX idx_replies_target ON replies(chat_id, reply_to_message_id, sender_user_id);
 CREATE INDEX idx_replies_target_msg ON replies(chat_id, reply_to_message_id, message_id);
 CREATE INDEX idx_replies_user ON replies(sender_user_id, posted_day);
+CREATE INDEX idx_replies_posted ON replies(posted_at);
 
 CREATE TABLE links (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -150,6 +152,8 @@ CREATE TABLE links (
 CREATE INDEX idx_links_key_time
   ON links(key, link_time, message_id, chat_id) WHERE key IS NOT NULL;
 CREATE INDEX idx_links_message ON links(chat_id, message_id, origin);
+CREATE INDEX idx_links_kind ON links(kind, origin, chat_id, message_id);
+CREATE INDEX idx_links_url ON links(url);
 CREATE INDEX idx_links_removed ON links(removed_at) WHERE removed_at IS NOT NULL;
 
 CREATE TABLE notices (
@@ -226,6 +230,7 @@ CREATE TABLE failed_updates (
 );
 
 CREATE INDEX idx_failed_updates_open ON failed_updates(resolved_at, received_at);
+CREATE INDEX idx_failed_updates_received ON failed_updates(received_at);
 
 CREATE TABLE audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
