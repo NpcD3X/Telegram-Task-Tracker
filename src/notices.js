@@ -58,6 +58,21 @@ async function noticeRow(db, chatId, messageId) {
   );
 }
 
+async function cancelPendingNotice(db, chatId, messageId) {
+  const notice = await noticeRow(db, chatId, messageId);
+  if (!notice || notice.notice_message_id !== null) return false;
+  await db.run(
+    `DELETE FROM outbox
+     WHERE notice_reply_chat_id = ? AND notice_reply_message_id = ? AND sent_at IS NULL`,
+    [chatId, messageId],
+  );
+  await db.run(
+    'DELETE FROM notices WHERE reply_chat_id = ? AND reply_message_id = ?',
+    [chatId, messageId],
+  );
+  return true;
+}
+
 async function insertNoticeRow(db, chatId, messageId, now) {
   const result = await db.run(
     `INSERT INTO notices (reply_chat_id, reply_message_id, status, created_at, updated_at)
@@ -176,9 +191,20 @@ export async function reconcileReplyNotice(db, {
   chatId, messageId, settings, now,
 }) {
   const status = await getReplyStatus(db, { chatId, messageId, settings });
-  if (status.status === 'none' || status.orphan) return 'none';
+  if (status.status === 'none' || status.orphan) {
+    await cancelPendingNotice(db, chatId, messageId);
+    return 'none';
+  }
   const notice = await noticeRow(db, chatId, messageId);
   const text = STATUS_TEXT[status.status];
+
+  // A pending edit can be stale after a quick second edit. Drop it before deciding.
+  await db.run(
+    `DELETE FROM outbox
+     WHERE method = 'editMessageText'
+       AND notice_reply_chat_id = ? AND notice_reply_message_id = ? AND sent_at IS NULL`,
+    [chatId, messageId],
+  );
 
   if (status.status === 'counted') {
     if (!notice || notice.status === 'counted') return 'counted';
