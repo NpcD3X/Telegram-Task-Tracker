@@ -1,7 +1,6 @@
 # Telegram Task Tracker
 
-A small Telegram bot that tracks tasks in a supergroup, one topic
-per region, and shows each member their completion rate and outstanding tasks.
+A Telegram bot that tracks tasks in a supergroup, one topic per region, and shows each member their completion rate and outstanding tasks.
 
 > **Project status:** under construction. The rules the bot must follow are in
 > [docs/SPEC.md](docs/SPEC.md). Setup and operating instructions will be added
