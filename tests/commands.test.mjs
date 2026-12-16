@@ -476,6 +476,37 @@ test('health check DMs admins when webhook info reports a problem', async () => 
   }
 });
 
+test('the immediate drain sends command replies but leaves notices for the slow drain', async () => {
+  const world = await makeWorld({ members: [] });
+  try {
+    await prepareSupergroup(world);
+    await world.adapter.run(
+      `INSERT INTO notices (reply_chat_id, reply_message_id, status, created_at, updated_at)
+       VALUES (?, 10, 'pending', 1, 1)`,
+      [CHAT],
+    );
+    const { enqueueOutbox, drainOutbox } = await import('../src/outbox.js');
+    await enqueueOutbox(world.adapter, {
+      params: { chat_id: ADMIN_ID, text: 'command reply' },
+      dedupeKey: 'cmd:test', sendAfter: 0, now: 0,
+    });
+    await enqueueOutbox(world.adapter, {
+      method: 'sendMessage',
+      params: { chat_id: CHAT, text: 'notice' },
+      noticeReplyChatId: CHAT, noticeReplyMessageId: 10,
+      noticeKind: 'duplicate', dedupeKey: 'notice:test', sendAfter: 0, now: 0,
+    });
+    const telegram = fakeTelegram();
+    await drainOutbox(world.adapter, {
+      telegram, now: 100, budget: 5, sleep: async () => {}, immediateOnly: true,
+    });
+    assert.deepEqual(telegram.calls.map((call) => call.params.text), ['command reply']);
+    assert.equal((await world.adapter.get("SELECT sent_at FROM outbox WHERE dedupe_key = 'notice:test'")).sent_at, null);
+  } finally {
+    world.close();
+  }
+});
+
 test('buildBackup includes every stored table and no prettified secret', async () => {
   const world = await makeWorld({ members: [] });
   try {
