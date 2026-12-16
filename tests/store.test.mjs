@@ -77,6 +77,70 @@ test('an edit that removes every task link keeps the task but marks it unrecogni
   }
 });
 
+test('a link added by an earlier edit keeps its edit time on a later edit', async () => {
+  const world = await makeWorld({
+    members: [{ username: 'bob', userId: 1001, joinDay: '2026-06-01' }],
+    tasks: [{ messageId: 1, links: links('https://x.com/setter/status/1') }],
+    replies: [
+      {
+        messageId: 45, replyTo: 1, userId: 1001, time: '10:00:00',
+        links: links('https://x.com/a/status/100'),
+      },
+    ],
+  });
+  try {
+    await storeReply(world.adapter, {
+      chatId: CHAT, messageId: 45, replyToMessageId: 1, senderUserId: 1001,
+      postedAt: ts('2026-06-01', '10:00:00'),
+      links: links('https://x.com/a/status/100', 'https://x.com/a/status/200'),
+      editedAt: ts('2026-06-01', '12:00:00'),
+      now: ts('2026-06-01', '12:00:00'),
+    });
+    await storeReply(world.adapter, {
+      chatId: CHAT, messageId: 45, replyToMessageId: 1, senderUserId: 1001,
+      postedAt: ts('2026-06-01', '10:00:00'),
+      links: links('https://x.com/a/status/100', 'https://x.com/a/status/200', 'https://x.com/a/status/300'),
+      editedAt: ts('2026-06-01', '13:00:00'),
+      now: ts('2026-06-01', '13:00:00'),
+    });
+    const rows = await world.adapter.all(
+      `SELECT key, link_time FROM links
+       WHERE chat_id = ? AND message_id = 45 AND origin = 'reply' ORDER BY key`,
+      [CHAT],
+    );
+    assert.deepEqual(rows.map((row) => [row.key, row.link_time]), [
+      ['x:100', ts('2026-06-01', '10:00:00')],
+      ['x:200', ts('2026-06-01', '12:00:00')],
+      ['x:300', ts('2026-06-01', '13:00:00')],
+    ]);
+  } finally {
+    world.close();
+  }
+});
+
+test('a reply first seen through an edit uses the edit date for its links', async () => {
+  const world = await makeWorld({
+    members: [{ username: 'bob', userId: 1001, joinDay: '2026-06-01' }],
+    tasks: [{ messageId: 1, links: links('https://x.com/setter/status/1') }],
+  });
+  try {
+    await storeReply(world.adapter, {
+      chatId: CHAT, messageId: 46, replyToMessageId: 1, senderUserId: 1001,
+      postedAt: ts('2026-06-01', '10:00:00'),
+      links: links('https://x.com/a/status/100'),
+      editedAt: ts('2026-06-01', '12:00:00'),
+      now: ts('2026-06-01', '12:00:00'),
+    });
+    const row = await world.adapter.get(
+      `SELECT link_time FROM links WHERE chat_id = ? AND message_id = 46`,
+      [CHAT],
+    );
+    assert.equal(row.link_time, ts('2026-06-01', '12:00:00'));
+  } finally {
+    world.close();
+  }
+});
+
 test('an orphan reply is stored, purged after 30 days, and attaches to a later task', async () => {
   const world = await makeWorld({
     members: [{ username: 'bob', userId: 1001, joinDay: '2026-05-01' }],

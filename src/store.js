@@ -21,7 +21,7 @@ async function syncLinks(db, {
   isEdit,
 }) {
   const existing = await db.all(
-    `SELECT id, identity, removed_at FROM links
+    `SELECT id, identity, removed_at, link_time FROM links
      WHERE chat_id = ? AND message_id = ? AND origin = ?`,
     [chatId, messageId, origin],
   );
@@ -34,7 +34,7 @@ async function syncLinks(db, {
     seen.add(identity);
     const row = byIdentity.get(identity);
     const linkTime = row && row.removed_at === null
-      ? messageTime
+      ? Number(row.link_time)
       : isEdit
         ? addedTime
         : messageTime;
@@ -117,7 +117,7 @@ export async function storeTask(db, {
     links,
     messageTime: existing?.posted_at ?? postedAt,
     addedTime: editedAt ?? postedAt,
-    isEdit: Boolean(existing) && editedAt !== null,
+    isEdit: editedAt !== null,
   });
 
   return {
@@ -173,7 +173,7 @@ export async function storeReply(db, {
     links,
     messageTime: postedAt,
     addedTime: editedAt ?? postedAt,
-    isEdit: Boolean(existing) && editedAt !== null,
+    isEdit: editedAt !== null,
   });
 
   return {
