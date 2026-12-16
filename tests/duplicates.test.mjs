@@ -352,6 +352,47 @@ test('profile-only and shortened links obey their settings', async () => {
   }
 });
 
+test('manual completions and overrides do not duplicate audit rows on replay', async () => {
+  const world = await makeWorld({
+    members: [
+      { username: 'user_a', userId: 1001, joinDay: '2026-06-01' },
+      { username: 'user_b', userId: 1002, joinDay: '2026-06-01' },
+    ],
+    tasks: [
+      { messageId: 1, links: links('https://x.com/setter/status/1') },
+      { messageId: 2, links: links('https://x.com/setter/status/2') },
+    ],
+    replies: [
+      { messageId: 10, replyTo: 1, userId: 1001, time: '10:00:00', links: links('https://x.com/a/status/500') },
+      { messageId: 11, replyTo: 2, userId: 1002, time: '11:00:00', links: links('https://x.com/b/status/500') },
+    ],
+  });
+  try {
+    const memberId = world.memberId('user_a');
+    await addManualCompletion(world.adapter, {
+      taskChatId: CHAT, taskMessageId: 2, memberId, actorUserId: 1,
+      reason: 'same reason', now: ts('2026-06-02'),
+    });
+    await addManualCompletion(world.adapter, {
+      taskChatId: CHAT, taskMessageId: 2, memberId, actorUserId: 1,
+      reason: 'same reason', now: ts('2026-06-03'),
+    });
+    assert.equal((await world.adapter.get("SELECT COUNT(*) AS count FROM audit_log WHERE action = 'add_manual_completion'")).count, 1);
+
+    await addDuplicateOverride(world.adapter, {
+      replyChatId: CHAT, replyMessageId: 11, actorUserId: 1,
+      reason: 'same override', now: ts('2026-06-02'),
+    });
+    await addDuplicateOverride(world.adapter, {
+      replyChatId: CHAT, replyMessageId: 11, actorUserId: 1,
+      reason: 'same override', now: ts('2026-06-03'),
+    });
+    assert.equal((await world.adapter.get("SELECT COUNT(*) AS count FROM audit_log WHERE action = 'override_duplicate'")).count, 1);
+  } finally {
+    world.close();
+  }
+});
+
 test('editing a task recomputes its type and links', async () => {
   const world = await makeWorld({
     members: [{ username: 'bob', userId: 1001, joinDay: '2026-06-01' }],

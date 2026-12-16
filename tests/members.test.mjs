@@ -160,6 +160,10 @@ test('topic-to-Army mapping is stored and editable', async () => {
     });
     assert.equal((await armyForTopic(world.adapter, CHAT, 700)).army_id, 4);
     assert.equal((await armyForTopic(world.adapter, CHAT, 701)), null);
+    await mapArmyTopic(world.adapter, {
+      chatId: CHAT, topicId: 700, armyId: 4, actorUserId: 1, now: ts('2026-06-03'),
+    });
+    assert.equal((await world.adapter.get("SELECT COUNT(*) AS count FROM audit_log WHERE action = 'map_topic'")).count, 2);
   } finally {
     world.close();
   }

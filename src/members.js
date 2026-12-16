@@ -246,19 +246,24 @@ export async function restoreMember(db, {
 export async function editMember(db, {
   memberId, username = undefined, xUsername = undefined, actorUserId, now, reason = null,
 }) {
+  const before = await db.get('SELECT username, x_username FROM members WHERE id = ?', [memberId]);
+  if (!before) return false;
   const changes = [];
   const params = [];
+  let different = false;
   if (username !== undefined) {
     const clean = username === null ? null : cleanUsername(username);
     changes.push('username = ?');
     params.push(clean);
+    if (before.username !== clean) different = true;
   }
   if (xUsername !== undefined) {
     const clean = xUsername === null ? null : cleanXUsername(xUsername);
     changes.push('x_username = ?');
     params.push(clean);
+    if (before.x_username !== clean) different = true;
   }
-  if (changes.length === 0) return false;
+  if (changes.length === 0 || !different) return false;
   params.push(memberId);
   await db.run(`UPDATE members SET ${changes.join(', ')} WHERE id = ?`, params);
   await appendAudit(db, {
@@ -271,11 +276,14 @@ export async function editMember(db, {
 export async function relinkMember(db, {
   memberId, userId, actorUserId, now, reason = null,
 }) {
+  const current = await db.get('SELECT user_id FROM members WHERE id = ?', [memberId]);
+  if (current?.user_id === userId) return false;
   await db.run('UPDATE members SET user_id = ? WHERE id = ?', [userId, memberId]);
   await appendAudit(db, {
     actorUserId, action: 'relink_member', targetType: 'member', targetId: memberId,
     reason, at: now,
   });
+  return true;
 }
 
 /** Backdate a membership row's start. The overlap trigger stays in charge. */
@@ -285,6 +293,7 @@ export async function backdateMembership(db, {
   if (!isValidDay(fromDay)) throw new Error('invalid join day');
   const row = await db.get('SELECT * FROM memberships WHERE id = ?', [membershipId]);
   if (!row) throw new Error('membership not found');
+  if (row.active_from_day === fromDay) return false;
   await db.run('UPDATE memberships SET active_from_day = ? WHERE id = ?', [fromDay, membershipId]);
   await appendAudit(db, {
     actorUserId, action: 'backdate_join', targetType: 'member', targetId: row.member_id,
@@ -344,6 +353,11 @@ export async function listArmyTopics(db) {
 }
 
 export async function mapArmyTopic(db, { chatId, topicId, armyId, actorUserId, now }) {
+  const current = await db.get(
+    'SELECT army_id FROM army_topics WHERE chat_id = ? AND topic_id = ?',
+    [chatId, topicId],
+  );
+  if (current?.army_id === armyId) return false;
   await db.run(
     `INSERT INTO army_topics (chat_id, topic_id, army_id) VALUES (?, ?, ?)
      ON CONFLICT(chat_id, topic_id) DO UPDATE SET army_id = excluded.army_id`,
@@ -353,6 +367,7 @@ export async function mapArmyTopic(db, { chatId, topicId, armyId, actorUserId, n
     actorUserId, action: 'map_topic', targetType: 'topic', targetId: `${chatId}:${topicId}`,
     reason: null, details: { army_id: armyId }, at: now,
   });
+  return true;
 }
 
 export async function armyForTopic(db, chatId, topicId) {

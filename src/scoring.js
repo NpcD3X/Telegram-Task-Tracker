@@ -645,6 +645,11 @@ export async function undoVoidTask(db, { chatId, messageId, actorUserId, reason,
 export async function addDuplicateOverride(db, {
   replyChatId, replyMessageId, actorUserId, reason, now,
 }) {
+  const existing = await db.get(
+    'SELECT * FROM duplicate_overrides WHERE reply_chat_id = ? AND reply_message_id = ?',
+    [replyChatId, replyMessageId],
+  );
+  if (existing && existing.reason === reason && existing.created_by === actorUserId) return false;
   await db.run(
     `INSERT INTO duplicate_overrides (reply_chat_id, reply_message_id, reason, created_by, created_at)
      VALUES (?, ?, ?, ?, ?)
@@ -656,6 +661,7 @@ export async function addDuplicateOverride(db, {
     actorUserId, action: 'override_duplicate', targetType: 'reply',
     targetId: `${replyChatId}:${replyMessageId}`, reason, at: now,
   });
+  return true;
 }
 
 export async function removeDuplicateOverride(db, {
@@ -692,6 +698,14 @@ export async function excludeReply(db, {
 export async function addManualCompletion(db, {
   taskChatId, taskMessageId, memberId, actorUserId, reason, now,
 }) {
+  const existing = await db.get(
+    `SELECT * FROM manual_completions
+     WHERE task_chat_id = ? AND task_message_id = ? AND member_id = ? AND removed_at IS NULL`,
+    [taskChatId, taskMessageId, memberId],
+  );
+  if (existing && existing.reason === reason && existing.created_by === actorUserId) {
+    return { changes: 0 };
+  }
   const result = await db.run(
     `INSERT INTO manual_completions
        (task_chat_id, task_message_id, member_id, reason, created_by, created_at)
