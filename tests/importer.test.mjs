@@ -193,6 +193,29 @@ test('import options set mappings, setters and the chat id; a second import is i
   }
 });
 
+test('the importer skips malformed messages instead of dating them at 1970', async () => {
+  const world = await makeWorld({ members: [] });
+  try {
+    const data = {
+      id: 1000000003,
+      type: 'supergroup',
+      messages: [
+        { id: 0, type: 'message', from_id: 'user901', forum_topic_id: 202, text: 'https://x.com/setter/status/1' },
+        { id: 2, type: 'message', from_id: 'user901', forum_topic_id: 202, text: 'https://x.com/setter/status/2' },
+      ],
+    };
+    const summary = await importTelegramExport(world.adapter, data, {
+      maps: [{ topicId: 202, armyName: 'Persian' }],
+      setterIds: [901],
+      now: UNIX('2026-06-02'),
+    });
+    assert.equal(summary.tasks, 0);
+    assert.equal(summary.skippedMalformed, 2);
+  } finally {
+    world.close();
+  }
+});
+
 test('the verifier parses old lines and reports member and task differences', async () => {
   const world = await makeWorld({
     members: [

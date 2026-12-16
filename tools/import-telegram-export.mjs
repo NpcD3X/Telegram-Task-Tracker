@@ -176,11 +176,18 @@ export async function importTelegramExport(adapter, data, {
     skippedTopic: 0,
     skippedSender: 0,
     skippedNoLink: 0,
+    skippedMalformed: 0,
   };
 
   // Tasks first, so replies can attach even when the export order is unusual.
   for (const message of messages) {
     if (message.type !== 'message') continue;
+    const messageId = Number(message.id);
+    const postedAt = exportTimestamp(message);
+    if (!Number.isSafeInteger(messageId) || !Number.isSafeInteger(postedAt) || postedAt <= 0) {
+      summary.skippedMalformed += 1;
+      continue;
+    }
     const fromId = exportFromUserId(message);
     if (!fromId) {
       summary.skippedSender += 1;
@@ -207,22 +214,27 @@ export async function importTelegramExport(adapter, data, {
     }
     await storeTask(adapter, {
       chatId: botChatId,
-      messageId: Number(message.id),
+      messageId,
       topicId,
       armyId: mapping.army_id,
       setterId: fromId,
-      postedAt: exportTimestamp(message),
+      postedAt,
       links,
       editedAt: null,
       now,
     });
-    tasks.set(Number(message.id), mapping.army_id);
+    tasks.set(messageId, mapping.army_id);
     summary.tasks += 1;
   }
 
   const replyIds = new Set();
   for (const message of messages) {
     if (message.type !== 'message') continue;
+    const messageId = Number(message.id);
+    const postedAt = exportTimestamp(message);
+    if (!Number.isSafeInteger(messageId) || !Number.isSafeInteger(postedAt) || postedAt <= 0) {
+      continue;
+    }
     const replyTo = Number(message.reply_to_message_id);
     if (!Number.isSafeInteger(replyTo)) continue;
     const fromId = exportFromUserId(message);
@@ -230,21 +242,21 @@ export async function importTelegramExport(adapter, data, {
     const topicId = exportTopicId(message);
     const links = extractLinks(exportMessageToBot(message));
     if (links.length === 0) continue;
-    if (replyIds.has(Number(message.id))) continue;
+    if (replyIds.has(messageId)) continue;
 
     const targetTask = tasks.has(replyTo);
     if (targetTask) {
       await storeReply(adapter, {
         chatId: botChatId,
-        messageId: Number(message.id),
+        messageId,
         replyToMessageId: replyTo,
         senderUserId: fromId,
-        postedAt: exportTimestamp(message),
+        postedAt,
         links,
         editedAt: null,
         now,
       });
-      replyIds.add(Number(message.id));
+      replyIds.add(messageId);
       summary.replies += 1;
       continue;
     }
@@ -259,15 +271,15 @@ export async function importTelegramExport(adapter, data, {
     if (!links.some((link) => isClassifiedKind(link.kind))) continue;
     await storeReply(adapter, {
       chatId: botChatId,
-      messageId: Number(message.id),
+      messageId,
       replyToMessageId: replyTo,
       senderUserId: fromId,
-      postedAt: exportTimestamp(message),
+      postedAt,
       links,
       editedAt: null,
       now,
     });
-    replyIds.add(Number(message.id));
+    replyIds.add(messageId);
     summary.orphans += 1;
   }
 
