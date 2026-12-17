@@ -398,6 +398,9 @@ test('the real SQL score matches the SPEC oracle on 1200 random scenarios', asyn
         );
         assert.deepEqual(actual, expected, `seed ${SEED} scenario ${index} member ${member.id}`);
       }
+    } catch (error) {
+      if (error?.message?.includes(`seed ${SEED}`)) throw error;
+      throw new Error(`seed ${SEED} scenario ${index}: ${error?.message ?? error}`);
     } finally {
       db.close();
     }
