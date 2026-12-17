@@ -30,6 +30,7 @@ the real SQL on `node:sqlite`; no database is mocked.
 
 | Setting | Test |
 | --- | --- |
+| `chat_messages_enabled` | `tests/chat-switch.test.mjs`: default on, group sends and edits suppressed when off, DMs/callbacks unaffected, suppressed rows are never sent later |
 | `duplicate_notice_enabled` | `tests/webhook.test.mjs`: "no notice ... when notices are disabled"; the default-on duplicate test |
 | `notify_wrong_type` | `tests/webhook.test.mjs`: "wrong-type notices only when the setting is on" |
 | `profile_only_x_counts` | `tests/links.test.mjs`: "qualifying proof rules..."; `tests/duplicates.test.mjs`: "profile-only and shortened links obey their settings" |
