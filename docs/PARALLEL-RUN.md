@@ -54,7 +54,9 @@ npx wrangler d1 execute telegram-task-tracker --remote --file private/members.sq
 
 It uses the same one-open-membership and no-overlap rules as `/addmember`; the
 database overlap trigger remains the final guard. It does not write audit rows, so
-run it once rather than replaying it.
+run it once rather than replaying it. D1 rejects `BEGIN`/`COMMIT`; the file is
+applied statement by statement, so a partial failure leaves earlier members in
+place. Check the command output if that happens.
 
 The first line must be one Army topic per `--map`. If the mappings were already
 created in D1, the same mapping is used from the local database; the flags above

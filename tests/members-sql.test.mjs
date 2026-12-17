@@ -50,7 +50,11 @@ test('bulk member SQL applies the same membership rules as addMember', async () 
 @user_b,x_b,CIS,2026-06-15`;
     const entries = parseMemberList(text);
     assert.deepEqual(entries.map((entry) => entry.army), ['Persian', 'Global', 'CIS']);
-    applied.exec(buildMemberSql(entries, { now: NOW }));
+    const generated = buildMemberSql(entries, { now: NOW });
+    const statements = generated.replace(/^--.*$/gm, '');
+    assert.doesNotMatch(statements, /^\s*BEGIN\b/m);
+    assert.doesNotMatch(statements, /^\s*COMMIT\b/m);
+    applied.exec(generated);
 
     for (const entry of entries) {
       await addMember(botAdapter, {
