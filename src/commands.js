@@ -1282,7 +1282,7 @@ export async function handlePrivateCommand(db, message, ctx) {
       await send(db, {
         chatId: message.chat.id,
         text: 'Too many commands. Please wait a minute and try again.',
-        dedupeKey: `cmd:${message.chat.id}:${message.message_id}:throttle`,
+        dedupeKey: `throttle:${from.id}:${Math.floor(ctx.now / 60)}`,
         now: ctx.now,
       });
       return true;

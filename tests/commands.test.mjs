@@ -127,7 +127,12 @@ test('a member is limited to ten commands a minute', async () => {
       fromId: 1001, username: 'user_a', messageId: 311,
     });
     assert.match((await lastText(world)).text, /Too many commands/);
+    await privateCommand(world, '/myid', {
+      fromId: 1001, username: 'user_a', messageId: 312,
+    });
+    assert.equal((await lastText(world)).text, 'Too many commands. Please wait a minute and try again.');
     assert.equal((await world.adapter.get('SELECT SUM(count) AS count FROM command_usage')).count, 10);
+    assert.equal((await world.adapter.get("SELECT COUNT(*) AS count FROM outbox WHERE params_json LIKE '%Too many commands%'")).count, 1);
   } finally {
     world.close();
   }

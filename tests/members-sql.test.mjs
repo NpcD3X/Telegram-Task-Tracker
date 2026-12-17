@@ -4,7 +4,9 @@ import { openTestDb } from './helpers/sqlite.mjs';
 import { sqliteAdapter } from '../src/db.js';
 import { addMember } from '../src/members.js';
 import {
+  armyCounts,
   buildMemberSql,
+  duplicateWarnings,
   parseMemberList,
 } from '../tools/members-to-sql.mjs';
 import { assertPrivatePath, repoRoot } from '../tools/lib.mjs';
@@ -104,18 +106,45 @@ test('bulk member SQL handles spaces, comments and an id-only member', async () 
   }
 });
 
-test('bulk SQL refuses an unknown Army instead of writing a broken membership', async () => {
-  const db = openTestDb();
-  try {
-    seed(db);
-    db.exec(buildMemberSql([{
+test('bulk SQL refuses an unknown Army loudly with the line number', () => {
+  assert.throws(
+    () => parseMemberList('@user_a,,Persain,2026-06-01'),
+    /line 1: unknown Army "Persain"/,
+  );
+  assert.throws(
+    () => buildMemberSql([{
       userId: 1004, username: null, xUsername: null, army: 'Unknown', joinDay: '2026-06-01',
-    }], { now: NOW }));
-    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM members').get().count, 0);
-    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM memberships').get().count, 0);
-  } finally {
-    db.close();
-  }
+    }], { now: NOW }),
+    /unknown Army "Unknown"/,
+  );
+});
+
+test('bulk SQL warns on duplicate ids or usernames and counts entries per Army', () => {
+  const entries = parseMemberList(`
+@user_a,,Persian,2026-06-01
+1002,,Global,2026-06-01
+@user_a,,CIS,2026-06-02
+1002,,Turkish,2026-06-03
+`);
+  const warnings = duplicateWarnings(entries);
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[0], /line 4: duplicate username/);
+  assert.match(warnings[1], /line 5: duplicate id/);
+  assert.deepEqual(armyCounts(entries), [
+    { army: 'Global', count: 1 },
+    { army: 'Vietnamese', count: 0 },
+    { army: 'Persian', count: 1 },
+    { army: 'Turkish', count: 1 },
+    { army: 'CIS', count: 1 },
+  ]);
+});
+
+test('bulk SQL appends a per-Army verification query', () => {
+  const sql = buildMemberSql(parseMemberList('@user_a,,Persian,2026-06-01'), { now: NOW });
+  assert.match(sql, /Verification: members and open memberships per Army/);
+  assert.match(sql, /COUNT\(DISTINCT m\.id\) AS members/);
+  assert.match(sql, /COUNT\(ms\.id\) AS open_memberships/);
+  assert.match(sql, /GROUP BY a\.name/);
 });
 
 test('real data paths inside the repo must be in private/ or local-data/', () => {

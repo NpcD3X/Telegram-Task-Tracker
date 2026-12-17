@@ -81,6 +81,45 @@ test('same time is tie-broken by message id, even when inserted out of order', a
   }
 });
 
+test('same-second link across two members is a tie: lower message id wins in both arrival orders', async () => {
+  const build = (reverse) => makeWorld({
+    members: [
+      { username: 'alice', userId: 1001, joinDay: '2026-06-01' },
+      { username: 'bob', userId: 1002, joinDay: '2026-06-01' },
+    ],
+    tasks: [
+      { messageId: 1, links: links('https://x.com/setter/status/1') },
+      { messageId: 2, links: links('https://x.com/setter/status/2') },
+    ],
+    replies: reverse
+      ? [
+        { messageId: 301, replyTo: 2, userId: 1002, time: '12:00:00', links: links('https://x.com/b/status/500') },
+        { messageId: 300, replyTo: 1, userId: 1001, time: '12:00:00', links: links('https://x.com/a/status/500') },
+      ]
+      : [
+        { messageId: 300, replyTo: 1, userId: 1001, time: '12:00:00', links: links('https://x.com/a/status/500') },
+        { messageId: 301, replyTo: 2, userId: 1002, time: '12:00:00', links: links('https://x.com/b/status/500') },
+      ],
+  });
+  const forward = await build(false);
+  const reverse = await build(true);
+  try {
+    for (const world of [forward, reverse]) {
+      assert.equal((await getReplyStatus(world.adapter, {
+        chatId: CHAT, messageId: 300, settings: world.settings,
+      })).status, 'counted');
+      assert.equal((await getReplyStatus(world.adapter, {
+        chatId: CHAT, messageId: 301, settings: world.settings,
+      })).status, 'duplicate');
+      assert.equal((await counts(world, 'alice')).counted, 1);
+      assert.equal((await counts(world, 'bob')).counted, 0);
+    }
+  } finally {
+    forward.close();
+    reverse.close();
+  }
+});
+
 test('earlier arrival inserted later wins because dedupe is computed at query time', async () => {
   const world = await makeWorld({
     members: [{ username: 'bob', userId: 1001, joinDay: '2026-06-01' }],

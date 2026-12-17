@@ -52,11 +52,15 @@ node tools/members-to-sql.mjs --in private/members.csv --out private/members.sql
 npx wrangler d1 execute telegram-task-tracker --remote --file private/members.sql
 ```
 
-It uses the same one-open-membership and no-overlap rules as `/addmember`; the
-database overlap trigger remains the final guard. It does not write audit rows, so
-run it once rather than replaying it. D1 rejects `BEGIN`/`COMMIT`; the file is
-applied statement by statement, so a partial failure leaves earlier members in
-place. Check the command output if that happens.
+It validates every Army name against the seeded five and fails with the line number
+on a typo, warns on duplicate ids or usernames in the list, prints counts per Army,
+and appends a `SELECT` for members and open memberships per Army to check against
+the sheet. It uses the same one-open-membership and no-overlap rules as
+`/addmember`; the database overlap trigger remains the final guard. It does not
+write audit rows, so run it once rather than replaying it. D1 rejects
+`BEGIN`/`COMMIT`; the file is applied statement by statement, so a partial failure
+leaves earlier members in place. Check the command output and the final `SELECT` if
+that happens.
 
 The first line must be one Army topic per `--map`. If the mappings were already
 created in D1, the same mapping is used from the local database; the flags above

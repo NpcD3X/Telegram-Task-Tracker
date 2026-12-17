@@ -12,11 +12,19 @@ import { classifyTask, parseLink } from '../src/links.js';
 import { normaliseSettings } from '../src/settings.js';
 import { oracleArmyRows, oracleMemberScore } from './oracle/oracle.mjs';
 
-const SEED = 0xA11CE2026;
-const SCENARIOS = 1200;
+const DEFAULT_SEED = 0xA11CE2026;
+const DEFAULT_SCENARIOS = 1200;
+const SEED = Number(process.env.ORACLE_SEED ?? DEFAULT_SEED);
+const SCENARIOS = Number(process.env.ORACLE_SCENARIOS ?? DEFAULT_SCENARIOS);
+const EXTRA_SEEDS = [0x5EED5EED, 0x1234ABCD];
+const EXTRA_SCENARIOS = 60;
 const CHAT_ID = -1001000000001;
 const ARMIES = [1, 2, 3, 4, 5];
 const START = '2026-05-01';
+
+function seedLabel(seed) {
+  return `0x${seed.toString(16).toUpperCase()}`;
+}
 
 function makeRandom(seed) {
   let state = seed >>> 0;
@@ -94,6 +102,26 @@ function makePools() {
 
 const POOLS = makePools();
 
+function normaliseMessageLinks(links) {
+  const map = new Map();
+  for (const link of links) {
+    const identity = link.key ?? `url:${link.url}`;
+    const existing = map.get(identity);
+    if (!existing) {
+      map.set(identity, { ...link });
+    } else if (link.active) {
+      // A later active copy models an edit that re-added a removed link.
+      map.set(identity, {
+        ...link,
+        active: true,
+        removedAt: null,
+        linkTime: Math.max(existing.linkTime, link.linkTime),
+      });
+    }
+  }
+  return [...map.values()];
+}
+
 function cleanLink(random, link, postedAt, editAt, forceRemoved = false) {
   const removed = forceRemoved || random() < 0.18;
   return {
@@ -106,8 +134,8 @@ function cleanLink(random, link, postedAt, editAt, forceRemoved = false) {
   };
 }
 
-function buildScenario(index) {
-  const random = makeRandom(SEED + index);
+function buildScenario(seed, index) {
+  const random = makeRandom(seed + index);
   const settings = normaliseSettings({
     profile_only_x_counts: random() < 0.3 ? 'true' : 'false',
     bare_chat_link_counts: random() < 0.3 ? 'true' : 'false',
@@ -180,7 +208,8 @@ function buildScenario(index) {
       if (random() < 0.5) add(pick(random, POOLS.other));
     }
     if (activeLinks.length === 0) add(pick(random, POOLS.other));
-    const activeForType = activeLinks.map((link) => ({ kind: link.kind }));
+    const finalLinks = normaliseMessageLinks([...activeLinks, ...removedLinks]);
+    const activeForType = finalLinks.filter((link) => link.active).map((link) => ({ kind: link.kind }));
     const type = classifyTask(activeForType);
     tasks.push({
       chatId: CHAT_ID,
@@ -191,7 +220,7 @@ function buildScenario(index) {
       postedDay: day,
       type,
       voided: random() < 0.1,
-      links: [...activeLinks, ...removedLinks],
+      links: finalLinks,
     });
   }
 
@@ -226,6 +255,11 @@ function buildScenario(index) {
     if (settings.shortened_links_count && random() < 0.2) addReply(pick(random, POOLS.shortened));
     if (random() < 0.2) addReply(pick(random, POOLS.other));
     if (links.length === 0) addReply(pick(random, validPool));
+    let finalLinks = normaliseMessageLinks(links);
+    if (!finalLinks.some((link) => link.active)) {
+      addReply(pick(random, validPool));
+      finalLinks = normaliseMessageLinks(links);
+    }
     const replyToReply = random() < 0.12 && replies.length > 0
       ? pick(random, replies).messageId
       : task.messageId;
@@ -238,7 +272,7 @@ function buildScenario(index) {
       postedDay: dayAt(dayIndex),
       excluded: random() < 0.04,
       override: random() < 0.1,
-      links,
+      links: finalLinks,
     });
   }
 
@@ -358,9 +392,9 @@ const ranges = [
   { startDay: '2026-05-15', endDayExclusive: '2026-08-15', label: 'custom' },
 ];
 
-test('the real SQL score matches the SPEC oracle on 1200 random scenarios', async () => {
-  for (let index = 0; index < SCENARIOS; index += 1) {
-    const scenario = buildScenario(index);
+async function runPropertySuite(seed, count) {
+  for (let index = 0; index < count; index += 1) {
+    const scenario = buildScenario(seed, index);
     const db = openTestDb();
     try {
       const adapter = await insertScenario(db, scenario);
@@ -382,7 +416,7 @@ test('the real SQL score matches the SPEC oracle on 1200 random scenarios', asyn
               counted: row.counted,
             })),
             expected,
-            `seed ${SEED} scenario ${index} army ${armyId} range ${range.label}`,
+            `seed ${seedLabel(seed)} scenario ${index} army ${armyId} range ${range.label}`,
           );
         }
       }
@@ -396,14 +430,24 @@ test('the real SQL score matches the SPEC oracle on 1200 random scenarios', asyn
         const expected = oracleMemberScore(
           scenario, member.id, ranges[1].startDay, ranges[1].endDayExclusive, scenario.settings,
         );
-        assert.deepEqual(actual, expected, `seed ${SEED} scenario ${index} member ${member.id}`);
+        assert.deepEqual(actual, expected, `seed ${seedLabel(seed)} scenario ${index} member ${member.id}`);
       }
     } catch (error) {
-      if (error?.message?.includes(`seed ${SEED}`)) throw error;
-      throw new Error(`seed ${SEED} scenario ${index}: ${error?.message ?? error}`);
+      if (error?.message?.includes(`seed ${seedLabel(seed)}`)) throw error;
+      throw new Error(`seed ${seedLabel(seed)} scenario ${index}: ${error?.message ?? error}`);
     } finally {
       db.close();
     }
+  }
+}
+
+test(`the real SQL score matches the SPEC oracle (${SCENARIOS} scenarios, seed ${seedLabel(SEED)})`, async () => {
+  await runPropertySuite(SEED, SCENARIOS);
+});
+
+test('the real SQL also matches the oracle on two more CI seeds', async () => {
+  for (const seed of EXTRA_SEEDS) {
+    await runPropertySuite(seed, EXTRA_SCENARIOS);
   }
 });
 

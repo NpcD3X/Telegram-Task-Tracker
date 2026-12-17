@@ -111,7 +111,13 @@ function replyCounts(reply, task, member, model, settings, allUses) {
     if (!isProofKind(link.kind, task.type, settings)) return false;
     if (!ownLinkAllowed(link, task, model, settings)) return false;
     if (reply.override) return true;
-    return !hasEarlierUse(link, task, model, settings, allUses);
+    return !hasEarlierUse(
+      { ...link, chatId: reply.chatId, messageId: reply.messageId },
+      task,
+      model,
+      settings,
+      allUses,
+    );
   });
 }
 
