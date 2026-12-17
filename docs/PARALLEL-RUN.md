@@ -28,16 +28,33 @@ with `--setting` in the verifier.
 ## 3. Build a local comparison database
 
 Export the group from Telegram Desktop to JSON (the owner does this, not the
-agent). One-chat export is simplest. The export is only ever on the owner's machine.
+agent). One-chat export is simplest. Keep every real file in `private/` or
+`local-data/` in the working copy; both are ignored. The tools refuse an input or
+database path inside the repository unless it is in one of those folders, and
+`.gitignore` blocks `result.json`, `*export*.json`, `old-scores*.txt`, `*.db` and
+`*.sql` as a second guard.
 
 ```bash
 node tools/import-telegram-export.mjs \
-  --export /path/to/result.json \
-  --db /tmp/tasks-local.sqlite \
+  --export private/result.json \
+  --db private/tasks-local.sqlite \
   --map 101=Global --map 102=Vietnamese --map 103=Persian \
   --map 104=Turkish --map 105=CIS \
   --setter 900
 ```
+
+For a large member list, use the bulk loader instead of dozens of `/addmember`
+commands. It accepts plain text or CSV (`username or id, optional X username,
+Army, join day`), writes SQL, and the owner applies that file with Wrangler:
+
+```bash
+node tools/members-to-sql.mjs --in private/members.csv --out private/members.sql
+npx wrangler d1 execute telegram-task-tracker --remote --file private/members.sql
+```
+
+It uses the same one-open-membership and no-overlap rules as `/addmember`; the
+database overlap trigger remains the final guard. It does not write audit rows, so
+run it once rather than replaying it.
 
 The first line must be one Army topic per `--map`. If the mappings were already
 created in D1, the same mapping is used from the local database; the flags above
@@ -69,8 +86,8 @@ Then compare:
 
 ```bash
 node tools/verify-old-scores.mjs \
-  --scores /tmp/old-scores.txt \
-  --db /tmp/tasks-local.sqlite \
+  --scores private/old-scores.txt \
+  --db private/tasks-local.sqlite \
   --army Persian \
   --range 2026-06
 ```

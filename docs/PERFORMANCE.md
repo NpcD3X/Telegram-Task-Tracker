@@ -47,6 +47,8 @@ slower than Telegram's published 30 messages/second bot-wide limit.
 - Effects are applied in small batches. The outbox is drained with a small send
   budget, and admin screens use a handful of queries, staying under the 50 queries
   per invocation limit.
+- Member commands are capped at 10 per UTC minute and 366 days per range, so a
+  single member cannot repeatedly read years of rows.
 
 ## Query plans checked in tests
 
@@ -90,7 +92,7 @@ task. Row counts are D1 `rows_read`, which counts rows scanned, not rows returne
 | Unclassified replies list | under 2,000 | `idx_links_kind` and reply rows |
 | Member list page | under 500 | member rows plus one indexed latest-membership probe |
 | Daily digest | under 1,000 | yesterday's tasks per Army |
-| Backup | one pass over every table | deliberate full export, admin only |
+| Backup | one pass over every table | deliberate full export; its read and CPU cost on a large database is **not verified** |
 
 `/status` is the one screen that deliberately counts whole tables. A `COUNT(*)` is
   the point of the screen; it is a single admin command, not a per-message path, and

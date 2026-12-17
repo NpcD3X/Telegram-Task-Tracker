@@ -397,6 +397,13 @@ Implementation notes:
 - "This week" in `/tasks` means Monday 00:00 UTC through today.
 - Admin output is paginated with an optional page argument: score, audit, tasks,
   member list. Other long lists are capped and say so.
+- Member commands are throttled to 10 per user per UTC minute through a small D1
+  counter (`command_usage`). A member's date range is capped at 366 days, so a
+  single `/score`/`/outstanding` cannot read years of rows.
+- `/status` shows the last update, last cron run, last digest, last health check and
+  last backup.
+- Erase deletes the member's stored rows and queued DMs, but it cannot delete a
+  backup that was already sent to an admin.
 - An admin override can be given with `/override <reply-link> [reason]` or the
   Override button on the duplicate list.
 - If Telegram sends `left_chat_member`, the admins get a warning with a Remove
@@ -450,3 +457,8 @@ the parallel run.
   assumption; Telegram publishes a 30 messages/second bot broadcast limit, not a
   per-group 20/minute figure in the Bot API page. Treated as **not verified** and
   handled conservatively by the outbox.
+- Whole-database backup reads and JSON serialisation can exceed the free CPU budget
+  on a large database. That cost is **not verified**.
+- The daily cron jobs run on exact UTC minutes (00:05, 00:10, 00:30, 03:00). If
+  Cloudflare skips that minute, the job waits for the next day; this is a known
+  limitation.

@@ -216,8 +216,12 @@ test('purge removes orphan replies older than 30 days and old failed updates', a
        VALUES ('sendMessage', '{}', 'old-sent', 0, ?, 0)`,
       [ts('2026-04-01')],
     );
+    await world.adapter.run(
+      'INSERT INTO command_usage (user_id, window_minute, count) VALUES (1001, 1, 1)',
+    );
     await purgeOldData(world.adapter, { now: ts('2026-06-15') });
     assert.equal((await world.adapter.get('SELECT COUNT(*) AS count FROM outbox')).count, 0);
+    assert.equal((await world.adapter.get('SELECT COUNT(*) AS count FROM command_usage')).count, 0);
   } finally {
     world.close();
   }

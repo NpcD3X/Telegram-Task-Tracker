@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { isClassifiedKind, extractLinks } from '../src/links.js';
 import { mapArmyTopic } from '../src/members.js';
 import { storeReply, storeTask } from '../src/store.js';
-import { openLocalDb, list, parseCli } from './lib.mjs';
+import { assertPrivatePath, openLocalDb, list, parseCli } from './lib.mjs';
 
 /** Convert an export chat id to the Bot API supergroup id. */
 export function exportChatId(data) {
@@ -297,6 +297,8 @@ async function main() {
     process.exitCode = 2;
     return;
   }
+  assertPrivatePath(args.export, '--export');
+  assertPrivatePath(args.db, '--db');
   const data = JSON.parse(readFileSync(args.export, 'utf8'));
   const { adapter, db } = openLocalDb(args.db);
   const maps = (await (async () => {

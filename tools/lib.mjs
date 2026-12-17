@@ -4,12 +4,36 @@
 
 import { DatabaseSync } from 'node:sqlite';
 import { readdirSync, readFileSync, mkdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sqliteAdapter } from '../src/db.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const root = join(here, '..');
+export const repoRoot = join(here, '..');
+const root = repoRoot;
+const privateRoots = [join(root, 'private'), join(root, 'local-data')];
+
+/**
+ * Real exports, old score tables and local databases must never be committed.
+ * A path outside the repository is fine; a path inside it must be in an ignored
+ * private folder.
+ */
+export function assertPrivatePath(filePath, label = 'file') {
+  if (typeof filePath !== 'string' || filePath === ':memory:') return filePath;
+  const absolute = resolve(filePath);
+  const rel = relative(root, absolute);
+  const inside = rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+  if (!inside) return filePath;
+  const privatePath = privateRoots.some(
+    (privateRoot) => absolute === privateRoot || absolute.startsWith(`${privateRoot}${sep}`),
+  );
+  if (!privatePath) {
+    throw new Error(
+      `${label} is inside the repository but not in private/ or local-data/. Move it to an ignored private folder.`,
+    );
+  }
+  return filePath;
+}
 
 export function openLocalDb(path) {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });

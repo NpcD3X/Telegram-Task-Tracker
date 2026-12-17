@@ -89,6 +89,50 @@ test('/outstanding paginates every remaining task with a link', async () => {
   }
 });
 
+test('member ranges over 12 months are refused; a 12-month range is accepted', async () => {
+  const world = await makeWorld({
+    members: [{ username: 'user_a', userId: 1001, joinDay: '2026-01-01' }],
+  });
+  try {
+    await prepareSupergroup(world);
+    await privateCommand(world, '/score 2026-01-01..2027-02-01', {
+      fromId: 1001, username: 'user_a', messageId: 60,
+    });
+    assert.match((await lastText(world)).text, /limited to 12 months/);
+    await privateCommand(world, '/outstanding 2026-01-01..2027-02-01', {
+      fromId: 1001, username: 'user_a', messageId: 61,
+    });
+    assert.match((await lastText(world)).text, /limited to 12 months/);
+    await privateCommand(world, '/score 2026-01-01..2026-12-31', {
+      fromId: 1001, username: 'user_a', messageId: 62,
+    });
+    assert.match((await lastText(world)).text, /Your score — 2026-01-01..2026-12-31/);
+  } finally {
+    world.close();
+  }
+});
+
+test('a member is limited to ten commands a minute', async () => {
+  const world = await makeWorld({
+    members: [{ username: 'user_a', userId: 1001, joinDay: '2026-06-01' }],
+  });
+  try {
+    await prepareSupergroup(world);
+    for (let index = 0; index < 10; index += 1) {
+      await privateCommand(world, '/myid', {
+        fromId: 1001, username: 'user_a', messageId: 300 + index,
+      });
+    }
+    await privateCommand(world, '/myid', {
+      fromId: 1001, username: 'user_a', messageId: 311,
+    });
+    assert.match((await lastText(world)).text, /Too many commands/);
+    assert.equal((await world.adapter.get('SELECT SUM(count) AS count FROM command_usage')).count, 10);
+  } finally {
+    world.close();
+  }
+});
+
 test('an unlinked member is told what to do; /myid shows the numeric id', async () => {
   const world = await makeWorld({ members: [] });
   try {
@@ -452,6 +496,23 @@ test('/status reports webhook, counts and the 70% storage warning', async () => 
     assert.match(text, /last error set, pending 2/);
     assert.match(text, /360\.0 MB of 500 MB/);
     assert.match(text, /70%/);
+    await world.adapter.run(
+      `INSERT INTO bot_state (key, value) VALUES ('last_digest_at', '1700000000')
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    );
+    await world.adapter.run(
+      `INSERT INTO bot_state (key, value) VALUES ('last_health_at', '1700000100')
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    );
+    await world.adapter.run(
+      `INSERT INTO bot_state (key, value) VALUES ('last_backup_at', '1700000200')
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    );
+    await privateCommand(world, '/status', { messageId: 151, telegram });
+    const jobs = (await lastText(world)).text;
+    assert.match(jobs, /Last digest: 2023-11-14/);
+    assert.match(jobs, /Last health: 2023-11-14/);
+    assert.match(jobs, /Last backup: 2023-11-14/);
     assert.equal((await lastText(world)).reply_markup.inline_keyboard[0][0].text, 'Retry failed updates');
     const state = await world.adapter.get("SELECT value FROM bot_state WHERE key = 'storage_warned'");
     assert.equal(state.value, 'true');
@@ -481,6 +542,7 @@ test('/backup queues a whole-database JSON document and the drain sends it', asy
     assert.equal(backup.format, 'telegram-task-tracker-backup');
     assert.ok(Array.isArray(backup.tables.tasks));
     assert.equal(backup.tables.tasks.length, 1);
+    assert.ok(Array.isArray(backup.tables.command_usage));
   } finally {
     world.close();
   }

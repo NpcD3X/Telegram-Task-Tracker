@@ -23,6 +23,7 @@ export const BACKUP_TABLES = [
   'failed_updates',
   'audit_log',
   'bot_state',
+  'command_usage',
 ];
 
 export async function buildBackup(db, { now }) {

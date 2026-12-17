@@ -447,6 +447,9 @@ export async function eraseMember(db, { memberId, actorUserId, now, reason = nul
     }
   }
 
+  if (member.user_id !== null) {
+    await db.run('DELETE FROM command_usage WHERE user_id = ?', [member.user_id]);
+  }
   await db.run('DELETE FROM manual_completions WHERE member_id = ?', [memberId]);
   await db.run('DELETE FROM memberships WHERE member_id = ?', [memberId]);
   await db.run('DELETE FROM members WHERE id = ?', [memberId]);

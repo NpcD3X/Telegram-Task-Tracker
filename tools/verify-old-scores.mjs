@@ -8,7 +8,7 @@
 // an issue or commit.
 
 import { readFileSync } from 'node:fs';
-import { openLocalDb, parseCli, list } from './lib.mjs';
+import { assertPrivatePath, openLocalDb, parseCli, list } from './lib.mjs';
 import {
   displayName,
   formatPercent,
@@ -137,6 +137,8 @@ async function main() {
     process.exitCode = 2;
     return;
   }
+  assertPrivatePath(args.scores, '--scores');
+  assertPrivatePath(args.db, '--db');
   const { adapter, db } = openLocalDb(args.db);
   try {
     const army = await adapter.get('SELECT * FROM armies WHERE lower(name) = lower(?)', [args.army]);

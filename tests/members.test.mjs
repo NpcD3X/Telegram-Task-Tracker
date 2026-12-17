@@ -152,6 +152,9 @@ test('erase permanently deletes member personal data and keeps an anonymous audi
        VALUES (?, 0, 'Error')`,
       [JSON.stringify({ update_id: 9, message: { from: { id: 1001 }, text: 'private' } })],
     );
+    await world.adapter.run(
+      'INSERT INTO command_usage (user_id, window_minute, count) VALUES (1001, 1, 1)',
+    );
     await eraseMember(world.adapter, {
       memberId, actorUserId: 1, now: ts('2026-06-03'), reason: 'request',
     });
@@ -164,6 +167,7 @@ test('erase permanently deletes member personal data and keeps an anonymous audi
       ['SELECT COUNT(*) AS n FROM duplicate_overrides WHERE reply_chat_id = ? AND reply_message_id = 10', [CHAT]],
       ["SELECT COUNT(*) AS n FROM outbox WHERE dedupe_key = 'member-dm'", []],
       ['SELECT COUNT(*) AS n FROM failed_updates', []],
+      ['SELECT COUNT(*) AS n FROM command_usage WHERE user_id = 1001', []],
     ]) {
       const row = await world.adapter.get(sql, params);
       assert.equal(row.n, 0, sql);

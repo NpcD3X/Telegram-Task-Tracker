@@ -227,5 +227,14 @@ export async function purgeOldData(db, { now, orphanDays = 30, failedDays = 14 }
     'DELETE FROM outbox WHERE sent_at IS NOT NULL AND sent_at < ?',
     [now - 7 * 86400],
   );
-  return { orphans: orphans.length, failed: failed.changes, sentOutbox: sent.changes };
+  const usage = await db.run(
+    'DELETE FROM command_usage WHERE window_minute < ?',
+    [Math.floor(now / 60) - 1440],
+  );
+  return {
+    orphans: orphans.length,
+    failed: failed.changes,
+    sentOutbox: sent.changes,
+    commandUsage: usage.changes,
+  };
 }

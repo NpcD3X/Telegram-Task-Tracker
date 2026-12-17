@@ -1,15 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { makeWorld, JUNE } from './helpers/world.mjs';
-import { CHAT, prepareSupergroup } from './helpers/updates.mjs';
+import {
+  ADMIN_ID, CHAT, SETTER_ID, messageUpdate, prepareSupergroup, telegramDate,
+} from './helpers/updates.mjs';
 import {
   exportChatId,
+  exportFromUserId,
   exportMessageToBot,
+  exportTopicId,
   flattenExportText,
   importTelegramExport,
 } from '../tools/import-telegram-export.mjs';
+import { processUpdate } from '../src/webhook.js';
 import { parseOldScoreLine, verifyOldScores } from '../tools/verify-old-scores.mjs';
-import { getMemberScore } from '../src/scoring.js';
+import { getMemberScore, getScoreRows } from '../src/scoring.js';
 import { readSettings } from '../src/settings.js';
 
 const UNIX = (day, time = '00:00:00') => String(Math.floor(Date.parse(`${day}T${time}Z`) / 1000));
@@ -155,6 +160,80 @@ test('importing a synthetic Telegram Desktop export creates the same stored data
     assert.equal(score.x_counted, 1);
   } finally {
     world.close();
+  }
+});
+
+function snapshots(db) {
+  return {
+    tasks: db.prepare(
+      `SELECT chat_id, message_id, topic_id, army_id, setter_id, posted_at, posted_day, type, voided_at, edited_at
+       FROM tasks ORDER BY chat_id, message_id`,
+    ).all(),
+    replies: db.prepare(
+      `SELECT chat_id, message_id, reply_to_message_id, sender_user_id, posted_at, posted_day, edited_at
+       FROM replies ORDER BY chat_id, message_id`,
+    ).all(),
+    links: db.prepare(
+      `SELECT chat_id, message_id, origin, identity, key, kind, url, link_time, link_day, link_month, removed_at
+       FROM links ORDER BY chat_id, message_id, origin, identity`,
+    ).all(),
+  };
+}
+
+test('the importer and the webhook store the same rows for the same messages', async () => {
+  const now = telegramDate('2026-06-10', '00:00:00');
+  const importWorld = await makeWorld({
+    members: [
+      { username: 'user_a', userId: 1001, joinDay: '2026-06-01' },
+      { username: 'user_b', userId: 1002, joinDay: '2026-06-01' },
+    ],
+  });
+  const hookWorld = await makeWorld({
+    members: [
+      { username: 'user_a', userId: 1001, joinDay: '2026-06-01' },
+      { username: 'user_b', userId: 1002, joinDay: '2026-06-01' },
+    ],
+  });
+  try {
+    await prepareSupergroup(importWorld);
+    await prepareSupergroup(hookWorld);
+    const data = syntheticExport();
+    await importTelegramExport(importWorld.adapter, data, { now });
+
+    const context = {
+      settings: hookWorld.settings,
+      supergroupChatId: CHAT,
+      adminIds: [ADMIN_ID],
+      now,
+    };
+    for (const message of data.messages) {
+      const bot = exportMessageToBot(message);
+      await processUpdate(hookWorld.adapter, messageUpdate({
+        updateId: Number(message.id),
+        messageId: Number(message.id),
+        fromId: exportFromUserId(message),
+        username: exportFromUserId(message) === SETTER_ID
+          ? 'setter'
+          : exportFromUserId(message) === 1001 ? 'user_a' : 'user_b',
+        topicId: exportTopicId(message),
+        date: Number(message.date_unixtime),
+        text: bot.text,
+        entities: bot.entities,
+        replyTo: message.reply_to_message_id === undefined ? null : Number(message.reply_to_message_id),
+      }), context);
+    }
+
+    assert.deepEqual(snapshots(hookWorld.db), snapshots(importWorld.db));
+    const importRows = await getScoreRows(importWorld.adapter, {
+      armyId: 1, ...JUNE, settings: importWorld.settings,
+    });
+    const hookRows = await getScoreRows(hookWorld.adapter, {
+      armyId: 1, ...JUNE, settings: hookWorld.settings,
+    });
+    assert.deepEqual(hookRows, importRows);
+  } finally {
+    importWorld.close();
+    hookWorld.close();
   }
 });
 

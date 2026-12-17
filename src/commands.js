@@ -62,6 +62,8 @@ import { storeTask } from './store.js';
 import { recordSetterReceipt, taskTypeLabel } from './receipts.js';
 
 const PAGE = 12;
+const MEMBER_COMMAND_LIMIT = 10;
+const MEMBER_RANGE_MAX_DAYS = 366;
 
 export const SETTING_SHORT = {
   duplicate_notice_enabled: 'dn',
@@ -174,6 +176,33 @@ async function resolveMember(db, token) {
   return db.get('SELECT * FROM members WHERE username = ?', [value.toLowerCase()]);
 }
 
+async function memberThrottleOk(db, userId, now) {
+  const minute = Math.floor(now / 60);
+  const row = await db.get(
+    'SELECT count FROM command_usage WHERE user_id = ? AND window_minute = ?',
+    [userId, minute],
+  );
+  if (Number(row?.count ?? 0) >= MEMBER_COMMAND_LIMIT) return false;
+  await db.run(
+    `INSERT INTO command_usage (user_id, window_minute, count) VALUES (?, ?, 1)
+     ON CONFLICT(user_id, window_minute) DO UPDATE SET count = count + 1`,
+    [userId, minute],
+  );
+  return true;
+}
+
+function rangeSpanDays(range) {
+  return (Date.parse(`${range.endDayExclusive}T00:00:00Z`) - Date.parse(`${range.startDay}T00:00:00Z`)) / 86400000;
+}
+
+/** Member ranges are capped at 12 months (366 days), to bound D1 reads. */
+function memberRange(value, now) {
+  const range = parseRange(value || 'this month', now);
+  if (!range) return { error: 'invalid', range: null };
+  if (rangeSpanDays(range) > MEMBER_RANGE_MAX_DAYS) return { error: 'long', range: null };
+  return { error: null, range };
+}
+
 async function supergroupChatId(db) {
   const row = await db.get("SELECT value FROM settings WHERE key = 'supergroup_chat_id'");
   const value = Number(row?.value ?? '');
@@ -255,11 +284,13 @@ async function memberHome(db, message, { settings, now }) {
 async function memberScoreRange(db, message, rangeText, { settings, now }) {
   const member = await findMemberByUserId(db, message.from.id);
   if (!member) return memberHome(db, message, { settings, now });
-  const range = parseRange(rangeText || 'this month', now);
+  const { range, error } = memberRange(rangeText, now);
   if (!range) {
     await send(db, {
       chatId: message.chat.id,
-      text: 'Use a month like 2026-06, a single day, or a range like 2026-06-01..2026-06-30.',
+      text: error === 'long'
+        ? 'Member ranges are limited to 12 months. Use a shorter range.'
+        : 'Use a month like 2026-06, a single day, or a range like 2026-06-01..2026-06-30.',
       dedupeKey: `cmd:${message.chat.id}:${message.message_id}:bad-range`,
       now,
     });
@@ -306,11 +337,14 @@ async function memberOutstanding(db, message, args, { settings, now }) {
     });
     return;
   }
-  const range = parseRange(args[0] || 'this month', now);
+  const { range, error } = memberRange(args[0], now);
   const page = Math.max(1, Number(args[1] ?? 1) || 1);
   if (!range) {
     await send(db, {
-      chatId: message.chat.id, text: 'Use /outstanding [range] [page].',
+      chatId: message.chat.id,
+      text: error === 'long'
+        ? 'Member ranges are limited to 12 months. Use /outstanding with a shorter range.'
+        : 'Use /outstanding [range] [page].',
       dedupeKey: `cmd:${message.chat.id}:${message.message_id}:outstanding-bad`, now,
     });
     return;
@@ -793,6 +827,9 @@ async function adminStatus(db, message, { now, telegram }) {
     '<b>Status</b>',
     `<pre>Last update: ${escapeHtml(state.last_update_at && state.last_update_at !== '0' ? utcLabel(Number(state.last_update_at)) : 'never')}
 Last cron: ${escapeHtml(state.last_cron_at && state.last_cron_at !== '0' ? utcLabel(Number(state.last_cron_at)) : 'never')}
+Last digest: ${escapeHtml(state.last_digest_at && state.last_digest_at !== '0' ? utcLabel(Number(state.last_digest_at)) : 'never')}
+Last health: ${escapeHtml(state.last_health_at && state.last_health_at !== '0' ? utcLabel(Number(state.last_health_at)) : 'never')}
+Last backup: ${escapeHtml(state.last_backup_at && state.last_backup_at !== '0' ? utcLabel(Number(state.last_backup_at)) : 'never')}
 Tasks: ${counts.tasks}
 Replies: ${counts.replies}
 Members: ${counts.members}
@@ -1239,6 +1276,18 @@ export async function handlePrivateCommand(db, message, ctx) {
     'complete', 'uncomplete', 'duplicates', 'override', 'unrecognised', 'unclassified',
     'settings', 'status', 'backup', 'retryfailed', 'setchat', 'topics', 'maptopic', 'setters',
   ]);
+
+  if (!admin && memberCommands.has(parsed.command)) {
+    if (!(await memberThrottleOk(db, from.id, ctx.now))) {
+      await send(db, {
+        chatId: message.chat.id,
+        text: 'Too many commands. Please wait a minute and try again.',
+        dedupeKey: `cmd:${message.chat.id}:${message.message_id}:throttle`,
+        now: ctx.now,
+      });
+      return true;
+    }
+  }
 
   if (parsed.command === 'start' || parsed.command === 'month') {
     await memberHome(db, message, ctx);
