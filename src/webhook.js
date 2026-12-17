@@ -7,15 +7,18 @@
 // and nothing is silently lost.
 
 import { extractLinks, isClassifiedKind } from './links.js';
-import { linkOnSight, armyForTopic } from './members.js';
+import { linkOnSight, armyForTopic, findMemberByUserId } from './members.js';
 import {
   reconcileNoticesForTask,
+  reconcileNoticesForKeys,
   reconcileReplyNotice,
 } from './notices.js';
 import { enqueueAdminMessages, enqueueOutbox } from './outbox.js';
 import { readSettings } from './settings.js';
-import { appendAudit } from './scoring.js';
-import { escapeHtml, utcTimeLabel } from './telegram.js';
+import { appendAudit, displayName } from './scoring.js';
+import { escapeHtml } from './telegram.js';
+import { recordSetterReceipt } from './receipts.js';
+import { handlePrivateCommand, handleCallback, handleGroupTaskCommand } from './commands.js';
 import { storeReply, storeTask } from './store.js';
 
 export const ANONYMOUS_ADMIN_ID = 1087968824;
@@ -38,31 +41,11 @@ function isAnonymous(message) {
   return Boolean(message.sender_chat) || message.from?.id === ANONYMOUS_ADMIN_ID;
 }
 
-function typeLabel(type) {
-  if (type === 'X') return 'X';
-  if (type === 'CHAT') return 'chat';
-  return 'unrecognised';
-}
-
 async function warnAnonymous(db, { message, topicId, adminIds, now }) {
   if (adminIds.length === 0) return;
   const text = `⚠️ A possible task in topic ${topicId} was ignored because the sender is anonymous. No task was recorded.`;
   await enqueueAdminMessages(db, adminIds, text, {
     dedupePrefix: `anon-warning:${message.chat.id}:${message.message_id}`,
-    now,
-  });
-}
-
-async function recordSetterReceipt(db, {
-  task, armyName, links, setterId, now,
-}) {
-  if (!links.length) return;
-  const text = `Recorded: ${escapeHtml(armyName)} Army, ${typeLabel(task.type)} task, ${utcTimeLabel(task.postedAt)} UTC, ${escapeHtml(links[0].url)}`;
-  await enqueueOutbox(db, {
-    method: 'sendMessage',
-    params: { chat_id: setterId, text, parse_mode: 'HTML' },
-    dedupeKey: `setter-receipt:${task.chatId}:${task.messageId}`,
-    sendAfter: now,
     now,
   });
 }
@@ -205,6 +188,14 @@ async function handleReply(db, {
           settings,
           now,
         });
+        const keys = await db.all(
+          `SELECT key FROM links
+           WHERE chat_id = ? AND message_id = ? AND origin = 'reply' AND key IS NOT NULL`,
+          [message.chat.id, message.message_id],
+        );
+        await reconcileNoticesForKeys(db, {
+          keys: keys.map((row) => row.key), settings, now,
+        });
       }
     }
     return false;
@@ -232,27 +223,33 @@ async function handleReply(db, {
       settings,
       now,
     });
+    if (edited) {
+      const keys = await db.all(
+        `SELECT key FROM links
+         WHERE chat_id = ? AND message_id = ? AND origin = 'reply' AND key IS NOT NULL`,
+        [message.chat.id, message.message_id],
+      );
+      await reconcileNoticesForKeys(db, {
+        keys: keys.map((row) => row.key), settings, now,
+      });
+    }
   }
   return true;
 }
 
-async function handlePrivateMessage(db, { message, settings, now }) {
-  const from = message.from;
-  if (!from) return;
-  if (typeof message.text !== 'string') return;
-  const command = message.text.trim().split(/\s+/)[0].toLowerCase();
-  if (command === '/start' || command === '/myid') {
-    // Interface text is added by the member/admin screen; linking happens here
-    // because it is a data rule, not a button.
-    await linkOnSight(db, { userId: from.id, username: from.username });
-  }
-}
-
 /** Process one update. Throws on internal errors; the caller stores it. */
 export async function processUpdate(db, update, {
-  settings, supergroupChatId, adminIds = [], now,
+  settings, supergroupChatId, adminIds = [], now, telegram = null, retryFailed = null,
 }) {
   if (!update || typeof update !== 'object') return { handled: false };
+
+  if (update.callback_query) {
+    await handleCallback(db, update.callback_query, {
+      settings, adminIds, now, telegram, retryFailed, supergroupChatId,
+    });
+    return { handled: true, kind: 'callback' };
+  }
+
   const edited = Boolean(update.edited_message);
   const message = update.message ?? update.edited_message;
   if (!message) return { handled: false };
@@ -263,12 +260,26 @@ export async function processUpdate(db, update, {
   }
 
   if (message.chat?.type === 'private') {
-    await handlePrivateMessage(db, { message, settings, now });
-    return { handled: true, kind: 'private' };
+    const handled = await handlePrivateCommand(db, message, {
+      settings, supergroupChatId, adminIds, now, telegram, retryFailed,
+    });
+    return { handled, kind: 'private' };
   }
 
   if (!supergroupChatId || message.chat?.id !== supergroupChatId) {
     return { handled: false };
+  }
+
+  if (message.left_chat_member) {
+    const left = await findMemberByUserId(db, message.left_chat_member.id);
+    if (left && adminIds.length > 0) {
+      await enqueueAdminMessages(db, adminIds, `${escapeHtml(displayName(left))} left the group. Remove from tracking?`, {
+        dedupePrefix: `left-member:${message.chat.id}:${message.message_id}:${left.id}`,
+        now,
+        keyboard: [[{ text: 'Remove from tracking', callback_data: `x:${left.id}` }]],
+      });
+    }
+    return { handled: true, kind: 'left_member' };
   }
 
   const topicId = message.message_thread_id ?? 0;
@@ -283,6 +294,11 @@ export async function processUpdate(db, update, {
     }
     return { handled: true, kind: 'anonymous' };
   }
+
+  const groupCommand = await handleGroupTaskCommand(db, message, {
+    settings, supergroupChatId, adminIds, now, telegram, retryFailed,
+  });
+  if (groupCommand) return { handled: true, kind: 'task_command' };
 
   const taskHandled = await handleTaskMessage(db, {
     message, edited, armyId: mapping.army_id, links, settings, now,
@@ -333,6 +349,7 @@ export async function handleWebhookRequest(request, {
   webhookSecret,
   adminIds,
   now,
+  telegram = null,
 }) {
   if (request.method !== 'POST') {
     return new Response('method not allowed', { status: 405 });
@@ -361,7 +378,10 @@ export async function handleWebhookRequest(request, {
     const settings = await readSettings(db);
     const supergroupChatId = await readSupergroupChatId(db);
     await processUpdate(db, update, {
-      settings, supergroupChatId, adminIds, now,
+      settings, supergroupChatId, adminIds, now, telegram,
+      retryFailed: (options = {}) => retryFailedUpdates(db, {
+        settings, supergroupChatId, adminIds, now, telegram, ...options,
+      }),
     });
     return new Response('ok', { status: 200 });
   } catch (error) {
@@ -378,7 +398,7 @@ export async function handleWebhookRequest(request, {
 
 /** Replay failed updates. All task/reply/outbox writes are idempotent. */
 export async function retryFailedUpdates(db, {
-  settings, supergroupChatId, adminIds = [], now, limit = 5,
+  settings, supergroupChatId, adminIds = [], now, telegram = null, limit = 5,
 }) {
   const rows = await db.all(
     `SELECT * FROM failed_updates
@@ -393,7 +413,10 @@ export async function retryFailedUpdates(db, {
     try {
       const update = JSON.parse(row.update_json);
       await processUpdate(db, update, {
-        settings, supergroupChatId, adminIds, now,
+        settings, supergroupChatId, adminIds, now, telegram,
+        retryFailed: (options = {}) => retryFailedUpdates(db, {
+          settings, supergroupChatId, adminIds, now, telegram, ...options,
+        }),
       });
       await db.run(
         'UPDATE failed_updates SET resolved_at = ?, retried_at = ? WHERE id = ?',

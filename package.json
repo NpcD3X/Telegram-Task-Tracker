@@ -3,12 +3,15 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Telegram ambassador task tracker for Cloudflare Workers and D1",
+  "description": "Telegram task tracker for Cloudflare Workers and D1",
   "license": "MIT",
   "engines": {
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test --test-reporter=spec tests/*.test.mjs"
+    "test": "node --test --test-reporter=spec tests/*.test.mjs",
+    "import": "node tools/import-telegram-export.mjs",
+    "verify": "node tools/verify-old-scores.mjs",
+    "members-sql": "node tools/members-to-sql.mjs"
   }
 }

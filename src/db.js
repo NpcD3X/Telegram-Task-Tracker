@@ -18,6 +18,18 @@ export function sqliteAdapter(db) {
         lastInsertRowid: Number(result.lastInsertRowid ?? 0),
       };
     },
+    async batch(statements) {
+      const results = [];
+      for (const statement of statements) {
+        results.push(await this.run(statement.sql, statement.params ?? []));
+      }
+      return results;
+    },
+    async sizeBytes() {
+      const pageCount = db.prepare('PRAGMA page_count').get();
+      const pageSize = db.prepare('PRAGMA page_size').get();
+      return Number(pageCount?.page_count ?? 0) * Number(pageSize?.page_size ?? 0);
+    },
   };
 }
 
@@ -38,6 +50,19 @@ export function d1Adapter(d1) {
         changes: Number(result.meta?.changes ?? 0),
         lastInsertRowid: Number(result.meta?.last_row_id ?? 0),
       };
+    },
+    async batch(statements) {
+      if (statements.length === 0) return [];
+      const prepared = statements.map((statement) => d1.prepare(statement.sql).bind(...(statement.params ?? [])));
+      const results = await d1.batch(prepared);
+      return results.map((result) => ({
+        changes: Number(result.meta?.changes ?? 0),
+        lastInsertRowid: Number(result.meta?.last_row_id ?? 0),
+      }));
+    },
+    async sizeBytes() {
+      const result = await d1.prepare('SELECT 1 AS ok').all();
+      return Number(result.meta?.size_after ?? 0);
     },
   };
 }

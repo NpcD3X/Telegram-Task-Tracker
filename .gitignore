@@ -7,3 +7,13 @@ coverage/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+
+# Real exports, old score tables and local databases stay private.
+private/
+local-data/
+result.json
+*export*.json
+old-scores*.txt
+*.db
+*.sql
+!migrations/*.sql

@@ -36,13 +36,15 @@ export async function enqueueOutbox(db, {
 
 /** Queue the same text to every admin, with a per-admin dedupe key. */
 export async function enqueueAdminMessages(db, adminIds, text, {
-  dedupePrefix, now, parseMode = 'HTML',
+  dedupePrefix, now, parseMode = 'HTML', keyboard = null,
 }) {
   let queued = 0;
   for (const adminId of adminIds) {
+    const params = { chat_id: adminId, text, parse_mode: parseMode };
+    if (keyboard && keyboard.length) params.reply_markup = { inline_keyboard: keyboard };
     const inserted = await enqueueOutbox(db, {
       method: 'sendMessage',
-      params: { chat_id: adminId, text, parse_mode: parseMode },
+      params,
       dedupeKey: `${dedupePrefix}:${adminId}`,
       sendAfter: now,
       now,
@@ -72,12 +74,16 @@ function retryAfterSeconds(response, attempts) {
 export async function drainOutbox(db, {
   telegram,
   now,
-  budget = 15,
+  budget = 10,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  immediateOnly = false,
 }) {
+  const filter = immediateOnly
+    ? "AND notice_kind IS NULL AND method <> 'backup'"
+    : '';
   const rows = await db.all(
     `SELECT * FROM outbox
-     WHERE sent_at IS NULL AND send_after <= ?
+     WHERE sent_at IS NULL AND send_after <= ? ${filter}
      ORDER BY send_after, id
      LIMIT ?`,
     [now, budget],
@@ -104,7 +110,15 @@ export async function drainOutbox(db, {
 
     let response;
     try {
-      response = await telegram.call(row.method, params);
+      if (row.method === 'backup') {
+        const { sendBackup } = await import('./backup.js');
+        response = await sendBackup(db, telegram, {
+          chatId: Number(params.chat_id),
+          now,
+        });
+      } else {
+        response = await telegram.call(row.method, params);
+      }
     } catch {
       await db.run(
         `UPDATE outbox SET attempts = attempts + 1, last_error = 'network',
@@ -116,21 +130,20 @@ export async function drainOutbox(db, {
     }
 
     if (response.ok) {
-      await db.run(
-        `UPDATE outbox SET attempts = attempts + 1, last_error = NULL, sent_at = ?
-         WHERE id = ?`,
-        [now, row.id],
-      );
-      sent += 1;
+      const statements = [{
+        sql: `UPDATE outbox SET attempts = attempts + 1, last_error = NULL, sent_at = ?
+              WHERE id = ?`,
+        params: [now, row.id],
+      }];
       if (row.notice_reply_chat_id !== null && row.notice_reply_message_id !== null) {
         const noticeMessageId = Number(response.result?.message_id ?? 0) || null;
         if (row.method === 'sendMessage') {
-          await db.run(
-            `UPDATE notices
-             SET notice_chat_id = ?, notice_message_id = ?, status = COALESCE(?, status),
-                 updated_at = ?
-             WHERE reply_chat_id = ? AND reply_message_id = ?`,
-            [
+          statements.push({
+            sql: `UPDATE notices
+                  SET notice_chat_id = ?, notice_message_id = ?, status = COALESCE(?, status),
+                      updated_at = ?
+                  WHERE reply_chat_id = ? AND reply_message_id = ?`,
+            params: [
               Number(response.result?.chat?.id ?? params.chat_id ?? 0) || null,
               noticeMessageId,
               row.notice_kind,
@@ -138,16 +151,18 @@ export async function drainOutbox(db, {
               row.notice_reply_chat_id,
               row.notice_reply_message_id,
             ],
-          );
+          });
         } else {
-          await db.run(
-            `UPDATE notices
-             SET status = COALESCE(?, status), updated_at = ?
-             WHERE reply_chat_id = ? AND reply_message_id = ?`,
-            [row.notice_kind, now, row.notice_reply_chat_id, row.notice_reply_message_id],
-          );
+          statements.push({
+            sql: `UPDATE notices
+                  SET status = COALESCE(?, status), updated_at = ?
+                  WHERE reply_chat_id = ? AND reply_message_id = ?`,
+            params: [row.notice_kind, now, row.notice_reply_chat_id, row.notice_reply_message_id],
+          });
         }
       }
+      await db.batch(statements);
+      sent += 1;
       continue;
     }
 
