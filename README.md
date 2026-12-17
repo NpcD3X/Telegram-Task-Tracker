@@ -253,7 +253,16 @@ In a private chat with the bot, as an admin:
 3. `/setters add 123456789` for each setter id.
 4. `/addmember Global 2026-06-01` followed by one `@username` or numeric id per
    line, optionally followed by an X username on the same line. Up to 8 lines per
-   command; send another command for more.
+   command. For a larger list, use the bulk loader:
+
+   ```bash
+   node tools/members-to-sql.mjs --in private/members.csv --out private/members.sql
+   npx wrangler d1 execute telegram-task-tracker --remote --file private/members.sql
+   ```
+
+   The list is CSV or plain text (`username or id, optional X username, Army,
+   join day`). It uses the same one-open-membership and no-overlap rules as
+   `/addmember`; keep the list and SQL in `private/` or `local-data/`.
 5. `/settings` and, during a parallel run, set `duplicate_notice_enabled = false`.
 6. `/status` to confirm the webhook, last update, cron, row counts and database
    size.
@@ -286,6 +295,8 @@ In a private chat with the bot, as an admin:
 | `/myid` | Show the numeric Telegram id to give an admin |
 
 Scores are always recomputed from the stored tasks, memberships, replies and links.
+Member commands are limited to 10 per user per UTC minute, and a member range is
+capped at 366 days, so one member cannot read years of history repeatedly.
 
 ## Admin commands
 
@@ -298,7 +309,7 @@ Admin commands are private-chat only. Everyone else is ignored.
 | `/topics`, `/maptopic <topic> <Army>` | List or change topic mapping |
 | `/setters [add|remove] <id>` | List or change setters |
 | `/members [page]`, `/unlinked`, `/member @user` | Member list and detail |
-| `/addmember <Army> [join-day]` + lines | Bulk add or update members |
+| `/addmember <Army> [join-day]` + lines | Bulk add/update; 8 lines per command, or use `tools/members-to-sql.mjs` |
 | `/remove @user [day]`, `/restore @user` | Remove or restore tracking |
 | `/relink @user <new-id>` | Link to a new Telegram id |
 | `/editmember @user x <x> \| army <Army> \| join <day>` | Edit member fields |
@@ -313,7 +324,7 @@ Admin commands are private-chat only. Everyone else is ignored.
 | `/duplicates`, `/override <reply-link> [reason]` | Duplicate list and override |
 | `/unrecognised`, `/unclassified` | Flagged task and reply lists |
 | `/settings` | Tunable settings with buttons |
-| `/status` | Last update, last cron, counts, webhook, database size |
+| `/status` | Last update/cron/digest/health/backup, counts, webhook, database size |
 | `/backup` | Queue a whole-database JSON file to the admin |
 | `/retryfailed` | Replay failed updates |
 
@@ -351,10 +362,13 @@ does not delete an unsent notice. The bot must be allowed to post in the topic.
 to the admin who asked, usually within a minute. A weekly backup is queued to the
 first admin on Monday at 00:30 UTC.
 
-The backup includes member ids, usernames, links, audit rows and raw failed updates.
-Keep it private. There is no automatic restore command in this version: the JSON is
+Real exports, old score tables and local databases belong in `private/` or
+`local-data/`, both ignored; the tools refuse a repository path outside those
+folders. The backup includes member ids, usernames, links, audit rows and raw failed
+updates. Keep it private. There is no automatic restore command in this version: the JSON is
 a full dump for manual recovery, inspection or moving to another SQLite/D1 database.
-A restore is a manual operation and is **not built**.
+A restore is a manual operation and is **not built**. Erasing a member does not
+remove a backup that was already sent to an admin; delete that file separately.
 
 ## Privacy and what is stored
 
@@ -370,7 +384,8 @@ The bot stores only what scoring and admin work need:
 - audit log: actor id, action, target id, time, reason;
 - failed updates: the raw update JSON, for 14 days — the only place message text is
   stored;
-- settings and the outbox.
+- settings, the outbox, and a one-day command throttle counter (`user id`, minute,
+  count). Sent outbox rows are deleted after seven days.
 
 Nothing else from the chat is stored. People who only chat and never post a task
 reply, never match a pending member and never orphan-reply leave no row. Logs, if
@@ -427,6 +442,16 @@ tracking is different: it keeps history and only closes the membership row.
   features but are not measured on a live deploy here.
 - The free-plan limits and the 500 MB database limit were read from Cloudflare's docs
   on 2026-12-16; re-check them before relying on them.
+- A whole-database backup reads every table and builds JSON in one run. Its read
+  and CPU cost on a large database is **not verified**; it may exceed the free
+  plan's 10 ms CPU target. Erase cannot remove a backup already sent.
+- The daily cron jobs run on exact UTC minutes (00:05, 00:10, 00:30, 03:00). If
+  Cloudflare skips that minute, the job waits for the next day. `/status` shows
+  when the digest, health check and backup last ran.
+- `/addmember` accepts at most 8 lines per command because of the free D1 query
+  budget. Use `tools/members-to-sql.mjs` for a larger list.
+- Member commands are throttled to 10 per user per UTC minute and ranges are capped
+  at 366 days; hitting either limit asks the member to wait or shorten the range.
 - Tests use `node:sqlite`, which Node 22 still marks experimental.
 
 ## Development
@@ -438,7 +463,8 @@ npm test
 The suite runs on Node 22 with no database mocks: every query runs on real SQLite
 with the real migrations. It covers the link table, worked examples, eligibility
 edges, duplicates, edits, voids, overrides, notices, cron, the importer on synthetic
-fixtures, and `EXPLAIN QUERY PLAN` checks. The CI check is named `tests`.
+fixtures, a 1,200-scenario SPEC oracle property test, the importer/webhook parity
+test, and `EXPLAIN QUERY PLAN` checks. The CI check is named `tests`.
 
 Docs:
 
