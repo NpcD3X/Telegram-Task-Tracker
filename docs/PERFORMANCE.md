@@ -120,7 +120,9 @@ Typical webhook messages:
 | Outbox send | ~1 outbox update + 1 notice update = 2 |
 
 At 50 tracked messages an hour plus server replies, the free 100,000 writes/day is
-far away. A weekly backup reads tables, it does not write rows.
+far away. A weekly backup reads every table and queues one outbox row. Serialising
+the whole JSON may exceed the 10 ms free CPU budget on a large database; that is a
+**not verified** risk, not a measured production number.
 
 ## Storage
 

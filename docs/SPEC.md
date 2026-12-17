@@ -117,8 +117,9 @@ Implementation notes:
   proof for either task type, keyed by its lower-cased host and path. The bot does
   not resolve shortened links. This exists only to mimic an older bot and is not
   recommended.
-- A task that remains `unrecognised` cannot be completed; it has no expected proof
-  kind. It is listed for admins.
+- A task that remains `unrecognised` cannot be completed by a reply; it has no
+  expected proof kind. It is listed for admins. An admin manual completion can still
+  count it.
 
 ## 5. Telegram quirk
 
@@ -190,8 +191,10 @@ Implementation notes:
   new open row from the same day. Database triggers reject overlapping rows.
 - Restore clears the `active_to_day` of the latest row, if that would not overlap.
 - Erase is different from remove: erase permanently deletes a member's personal data
-  (member row, membership rows, their replies and their notices) and writes an audit
-  entry that names only the now-deleted internal member id, not a username.
+  (member row, membership rows, their replies, notices, queued DMs and failed updates
+  that name them) and writes an audit entry that names only the now-deleted internal
+  member id, not a username. A setter role is separate: remove it with
+  `/setters remove`, and task rows keep the setter id for provenance.
 
 ## 8. Score
 
@@ -311,6 +314,10 @@ Cloudflare secrets or settings, never in the repository.
 
 An admin "erase member" function permanently deletes a member's personal data,
 separate from "remove from tracking".
+
+The outbox stores the bot's own outgoing messages, not a transcript of the chat.
+Sent outbox rows are deleted after seven days. Raw failed-update text is deleted
+after 14 days.
 
 ## Storage and read budget
 
