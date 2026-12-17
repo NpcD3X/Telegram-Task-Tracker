@@ -117,8 +117,9 @@ Implementation notes:
   proof for either task type, keyed by its lower-cased host and path. The bot does
   not resolve shortened links. This exists only to mimic an older bot and is not
   recommended.
-- A task that remains `unrecognised` cannot be completed; it has no expected proof
-  kind. It is listed for admins.
+- A task that remains `unrecognised` cannot be completed by a reply; it has no
+  expected proof kind. It is listed for admins. An admin manual completion can still
+  count it.
 
 ## 5. Telegram quirk
 
@@ -190,8 +191,10 @@ Implementation notes:
   new open row from the same day. Database triggers reject overlapping rows.
 - Restore clears the `active_to_day` of the latest row, if that would not overlap.
 - Erase is different from remove: erase permanently deletes a member's personal data
-  (member row, membership rows, their replies and their notices) and writes an audit
-  entry that names only the now-deleted internal member id, not a username.
+  (member row, membership rows, their replies, notices, queued DMs and failed updates
+  that name them) and writes an audit entry that names only the now-deleted internal
+  member id, not a username. A setter role is separate: remove it with
+  `/setters remove`, and task rows keep the setter id for provenance.
 
 ## 8. Score
 
@@ -312,6 +315,10 @@ Cloudflare secrets or settings, never in the repository.
 An admin "erase member" function permanently deletes a member's personal data,
 separate from "remove from tracking".
 
+The outbox stores the bot's own outgoing messages, not a transcript of the chat.
+Sent outbox rows are deleted after seven days. Raw failed-update text is deleted
+after 14 days.
+
 ## Storage and read budget
 
 Text is small, but the free plan limits rows read per day, and the duplicate check
@@ -363,7 +370,20 @@ a choice), plus Undo; add a missed task by replying `/task` to the setter's mess
 the topic (setters and admins only); manual completion add/remove with a reason;
 flagged duplicates list with override; unrecognised tasks and "replies with links we
 could not classify" lists; settings screen for the tunable settings; `/status`;
-`/backup` sends the whole database as a JSON file to the admin (also weekly by cron).
+`/backup` sends the whole database as a JSON file to the admin (also weekly by cron);
+`/report [range]` sends one live summary message for all five Armies in seed order
+(Global, Vietnamese, Persian, Turkish, CIS).
+
+`/report` is manual only: no cron, no automatic send, no file. Its default period is
+this month so far. The argument is the same parser as `/score` (month, day, or
+start..end) and is validated. For each Army it shows the non-voided task count with
+the X and Chat split (unrecognised tasks are in the total but neither bracket), the
+number of members with at least one eligible task, and the Army average under the
+`army_average` setting. An Army with no tasks shows 0/0/`no tasks`. The total score
+average is the mean of every tracked member's percentage, counting a member once per
+Army they are tracked in; one decimal, round half up, `no tasks` when empty. The
+message must fit one Telegram message; five Armies fit. The report uses
+`getScoreRows`/`getArmyTaskCounts`, not a second scoring implementation.
 
 Every void, add, override, removal and erase is written to an append-only audit log
 (who, what, when, reason). Scores update immediately because they are always
@@ -402,6 +422,9 @@ Implementation notes:
   single `/score`/`/outstanding` cannot read years of rows.
 - `/status` shows the last update, last cron run, last digest, last health check and
   last backup.
+- `/report` is admin-private only, uses the same score rows as `/score`, and builds
+  five bounded Army queries plus five indexed task-count probes. It does not scan
+  all history.
 - Erase deletes the member's stored rows and queued DMs, but it cannot delete a
   backup that was already sent to an admin.
 - An admin override can be given with `/override <reply-link> [reason]` or the

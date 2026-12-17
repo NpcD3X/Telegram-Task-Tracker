@@ -71,6 +71,29 @@ test('unrecognised and unclassified admin lists use their indexes', async () => 
   }
 });
 
+test('report task-count query uses the Army/day index', async () => {
+  const world = await makeWorld({ members: [] });
+  try {
+    const text = world.db
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN type = 'X' THEN 1 ELSE 0 END), 0) AS x,
+                COALESCE(SUM(CASE WHEN type = 'CHAT' THEN 1 ELSE 0 END), 0) AS chat
+         FROM tasks INDEXED BY idx_tasks_army_day
+         WHERE army_id = 1 AND posted_day >= '2026-06-01' AND posted_day < '2026-07-01'
+           AND voided_at IS NULL`,
+      )
+      .all()
+      .map((row) => row.detail)
+      .join('\n');
+    assert.match(text, /idx_tasks_army_day/);
+    assert.doesNotMatch(text, /SCAN tasks\b/);
+  } finally {
+    world.close();
+  }
+});
+
 test('member audit query uses the member and Army indexes, not a history scan', async () => {
   const world = await makeWorld({
     members: [{ username: 'user_a', userId: 1001, joinDay: '2026-06-01' }],

@@ -103,7 +103,30 @@ export function rankRows(rows) {
   });
 }
 
-/** Army average, one decimal. */
+/** Mean of the member percentages in the rows, one decimal, or no tasks. */
+export function meanPercentLabel(rows) {
+  const withTasks = rows.filter((row) => row.eligible > 0);
+  if (withTasks.length === 0) return 'no tasks';
+  const mean =
+    withTasks.reduce((sum, row) => sum + (row.counted / row.eligible) * 100, 0) /
+    withTasks.length;
+  const tenths = Math.floor(mean * 10 + 0.5);
+  return `${Math.floor(tenths / 10)}.${tenths % 10}%`;
+}
+
+/** Army average as a plain percentage, following the army_average setting. */
+export function armyAveragePercent(rows, mode = 'mean_of_members') {
+  const withTasks = rows.filter((row) => row.eligible > 0);
+  if (withTasks.length === 0) return 'no tasks';
+  if (mode === 'overall') {
+    const counted = withTasks.reduce((sum, row) => sum + row.counted, 0);
+    const eligible = withTasks.reduce((sum, row) => sum + row.eligible, 0);
+    return formatPercent(counted, eligible);
+  }
+  return meanPercentLabel(withTasks);
+}
+
+/** Army average, one decimal, with the older screen suffix. */
 export function armyAverage(rows, mode = 'mean_of_members') {
   const withTasks = rows.filter((row) => row.eligible > 0);
   if (withTasks.length === 0) return 'no tasks';
@@ -112,11 +135,7 @@ export function armyAverage(rows, mode = 'mean_of_members') {
     const eligible = withTasks.reduce((sum, row) => sum + row.eligible, 0);
     return `${formatScore(counted, eligible)} overall`;
   }
-  const mean =
-    withTasks.reduce((sum, row) => sum + (row.counted / row.eligible) * 100, 0) /
-    withTasks.length;
-  const tenths = Math.floor(mean * 10 + 0.5);
-  return `${Math.floor(tenths / 10)}.${tenths % 10}% mean`;
+  return `${meanPercentLabel(withTasks)} mean`;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -280,6 +299,23 @@ export function scoreRowsQuery({ armyId, startDay, endDayExclusive, settings }) 
 export async function getScoreRows(db, params) {
   const { sql, params: values } = scoreRowsQuery(params);
   return db.all(sql, values);
+}
+
+export async function getArmyTaskCounts(db, { armyId, startDay, endDayExclusive }) {
+  const row = await db.get(
+    `SELECT COUNT(*) AS total,
+            COALESCE(SUM(CASE WHEN type = 'X' THEN 1 ELSE 0 END), 0) AS x,
+            COALESCE(SUM(CASE WHEN type = 'CHAT' THEN 1 ELSE 0 END), 0) AS chat
+     FROM tasks INDEXED BY idx_tasks_army_day
+     WHERE army_id = ? AND posted_day >= ? AND posted_day < ?
+       AND voided_at IS NULL`,
+    [armyId, startDay, endDayExclusive],
+  );
+  return {
+    total: Number(row?.total ?? 0),
+    x: Number(row?.x ?? 0),
+    chat: Number(row?.chat ?? 0),
+  };
 }
 
 export async function getMemberScore(db, { memberId, startDay, endDayExclusive, settings }) {

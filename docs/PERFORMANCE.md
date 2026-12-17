@@ -82,6 +82,7 @@ task. Row counts are D1 `rows_read`, which counts rows scanned, not rows returne
 | Screen | Estimate | Why |
 | --- | --- | --- |
 | One Army, one month score table | 50,000–300,000 | ~300 tasks × ~30 members eligible, with index probes per pair |
+| `/report`, all five Armies, one month | 5 × the score-table estimate plus five indexed counts; roughly 250,000–1,500,000 | five bounded score queries and `idx_tasks_army_day` counts |
 | One member `/start` score and outstanding list | 2,000–15,000 | one member's memberships × that month's tasks |
 | One member audit | 5,000–30,000 | one member × ~300 tasks plus reply/link probes |
 | Duplicate notices list | under 5,000 | 100 notices plus their reply and link probes |
@@ -120,7 +121,9 @@ Typical webhook messages:
 | Outbox send | ~1 outbox update + 1 notice update = 2 |
 
 At 50 tracked messages an hour plus server replies, the free 100,000 writes/day is
-far away. A weekly backup reads tables, it does not write rows.
+far away. A weekly backup reads every table and queues one outbox row. Serialising
+the whole JSON may exceed the 10 ms free CPU budget on a large database; that is a
+**not verified** risk, not a measured production number.
 
 ## Storage
 
