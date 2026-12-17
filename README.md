@@ -149,6 +149,7 @@ in `/settings`; every button re-checks that the clicker is an admin.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
+| `chat_messages_enabled` | `true` | Master switch. `false` = the bot sends nothing to any group or topic (DMs to admins and setters still work) |
 | `duplicate_notice_enabled` | `true` | Send the duplicate-link warning at all |
 | `notify_wrong_type` | `false` | Warn on a reply with a link of the wrong kind |
 | `profile_only_x_counts` | `false` | Accept an X profile link as an X-task proof |
@@ -266,7 +267,9 @@ In a private chat with the bot, as an admin:
    Army, and appends a members/open-memberships verification `SELECT`. It uses the
    same one-open-membership and no-overlap rules as `/addmember`; keep the list and
    SQL in `private/` or `local-data/`.
-5. `/settings` and, during a parallel run, set `duplicate_notice_enabled = false`.
+5. `/settings`. While you are still setting up, and while another admin is in the group, set
+   `chat_messages_enabled = false` so the bot stays silent in the group; turn it on when ready.
+   During a parallel run also set `duplicate_notice_enabled = false`.
 6. `/status` to confirm the webhook, last update, cron, row counts and database
    size.
 

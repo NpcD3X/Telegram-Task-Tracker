@@ -4,6 +4,13 @@
 
 export const SETTING_DEFINITIONS = [
   {
+    key: 'chat_messages_enabled',
+    label: 'Messages in the group chat',
+    description: 'Master switch. When false the bot sends nothing to any group or topic. Direct messages to admins and setters still work.',
+    default: 'true',
+    values: ['true', 'false'],
+  },
+  {
     key: 'duplicate_notice_enabled',
     label: 'Duplicate notices',
     description: 'Send the short duplicate-link notice in the topic.',
@@ -76,6 +83,7 @@ export function normaliseSettings(input = {}) {
       result[definition.key] = raw ? 'true' : 'false';
     }
   }
+  result.chat_messages_enabled = result.chat_messages_enabled === 'true';
   result.duplicate_notice_enabled = result.duplicate_notice_enabled === 'true';
   result.notify_wrong_type = result.notify_wrong_type === 'true';
   result.profile_only_x_counts = result.profile_only_x_counts === 'true';

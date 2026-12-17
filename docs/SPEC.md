@@ -256,6 +256,11 @@ Keep a notices table (reply message id, notice message id, status). Setting
 `duplicate_notice_enabled`, default `true`; it should be `false` during the parallel
 run with the old bot.
 
+Master switch `chat_messages_enabled` (default `true`): when `false`, the outbox drain
+marks every queued message to a group or topic (negative chat id) as finished without
+sending it, so nothing is sent later when the switch is turned back on. Direct messages
+to admins and setters, backups and callback answers are not affected. Tracking continues.
+
 Telegram allows about 20 messages a minute per group. Send through an outbox table
 drained by the cron (about 1 per second), obey 429 `Retry-After`, never drop a
 notice silently, and cap bursts: if a member triggers more than 5 notices within a
@@ -458,6 +463,7 @@ the parallel run.
 
 | Setting | Default | Values |
 | --- | --- | --- |
+| `chat_messages_enabled` | `true` | `true`, `false` |
 | `duplicate_notice_enabled` | `true` | `true`, `false` |
 | `notify_wrong_type` | `false` | `true`, `false` |
 | `profile_only_x_counts` | `false` | `true`, `false` |

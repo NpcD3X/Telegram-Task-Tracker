@@ -91,10 +91,39 @@ export async function drainOutbox(db, {
   let sent = 0;
   let failed = 0;
   let retried = 0;
+  let suppressed = 0;
+  let processed = 0;
+
+  // Master switch. When it is off, nothing may reach a group or topic. Telegram
+  // group and supergroup chat ids are negative; people (admins, setters) are
+  // positive, so direct messages and backups still go out.
+  const chatSwitch = await db.get(
+    "SELECT value FROM settings WHERE key = 'chat_messages_enabled'",
+  );
+  const chatMessagesOff = chatSwitch?.value === 'false';
 
   for (let index = 0; index < rows.length; index += 1) {
-    if (index > 0) await sleep(1000);
     const row = rows[index];
+    if (chatMessagesOff && row.method !== 'backup') {
+      let target = null;
+      try {
+        target = Number(JSON.parse(row.params_json)?.chat_id);
+      } catch {
+        target = null;
+      }
+      if (Number.isFinite(target) && target < 0) {
+        // Finished without sending, so it is never sent later when the switch
+        // is turned back on. The notice row is left alone: no message exists.
+        await db.run(
+          `UPDATE outbox SET sent_at = ?, last_error = 'chat_messages_off' WHERE id = ?`,
+          [now, row.id],
+        );
+        suppressed += 1;
+        continue;
+      }
+    }
+    if (processed > 0) await sleep(1000);
+    processed += 1;
     let params;
     try {
       params = JSON.parse(row.params_json);
@@ -175,5 +204,5 @@ export async function drainOutbox(db, {
     retried += 1;
     if (response.errorCode === 429) break;
   }
-  return { sent, failed, retried };
+  return { sent, failed, retried, suppressed };
 }

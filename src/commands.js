@@ -67,6 +67,7 @@ const MEMBER_COMMAND_LIMIT = 10;
 const MEMBER_RANGE_MAX_DAYS = 366;
 
 export const SETTING_SHORT = {
+  chat_messages_enabled: 'cm',
   duplicate_notice_enabled: 'dn',
   notify_wrong_type: 'nw',
   profile_only_x_counts: 'px',
@@ -881,6 +882,7 @@ Members: ${counts.members}
 Memberships: ${counts.memberships}
 Open failed updates: ${counts.failed_updates}
 Unsent outbox: ${outbox.count}
+Messages in group chat: ${(await currentSettings(db)).chat_messages_enabled ? 'on' : 'OFF (nothing is sent to groups)'}
 Webhook: ${escapeHtml(webhook)}
 Database: ${mb.toFixed(1)} MB of 500 MB (${percent.toFixed(1)}%)</pre>`,
   ];

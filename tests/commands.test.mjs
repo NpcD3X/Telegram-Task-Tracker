@@ -228,7 +228,8 @@ test('the settings button changes a setting, edits the screen and writes audit',
     await prepareSupergroup(world);
     await privateCommand(world, '/settings', { messageId: 120 });
     const keyboard = (await lastText(world)).reply_markup.inline_keyboard;
-    const data = keyboard[0][0].callback_data;
+    assert.equal(keyboard[0][0].callback_data, 's:cm:false', 'master switch is the first button');
+    const data = keyboard.flat().map((button) => button.callback_data).find((item) => item.startsWith('s:dn:'));
     assert.equal(data, 's:dn:false');
 
     const context = await ctx(world);
