@@ -261,8 +261,11 @@ In a private chat with the bot, as an admin:
    ```
 
    The list is CSV or plain text (`username or id, optional X username, Army,
-   join day`). It uses the same one-open-membership and no-overlap rules as
-   `/addmember`; keep the list and SQL in `private/` or `local-data/`.
+   join day`). It validates every Army against the seeded names and fails with the
+   line number on a typo, warns on duplicate ids or usernames, prints counts per
+   Army, and appends a members/open-memberships verification `SELECT`. It uses the
+   same one-open-membership and no-overlap rules as `/addmember`; keep the list and
+   SQL in `private/` or `local-data/`.
 5. `/settings` and, during a parallel run, set `duplicate_notice_enabled = false`.
 6. `/status` to confirm the webhook, last update, cron, row counts and database
    size.
@@ -463,8 +466,15 @@ npm test
 The suite runs on Node 22 with no database mocks: every query runs on real SQLite
 with the real migrations. It covers the link table, worked examples, eligibility
 edges, duplicates, edits, voids, overrides, notices, cron, the importer on synthetic
-fixtures, a 1,200-scenario SPEC oracle property test, the importer/webhook parity
-test, and `EXPLAIN QUERY PLAN` checks. The CI check is named `tests`.
+fixtures, a 1,320-scenario SPEC oracle property test across three fixed seeds,
+the importer/webhook parity test, and `EXPLAIN QUERY PLAN` checks. The CI check is named `tests`.
+
+The oracle test accepts `ORACLE_SEED` and `ORACLE_SCENARIOS` for a custom primary
+run; the two extra CI seeds use 60 scenarios each. For example:
+
+```bash
+ORACLE_SEED=0x0BADF00D ORACLE_SCENARIOS=500 npm test
+```
 
 Docs:
 
