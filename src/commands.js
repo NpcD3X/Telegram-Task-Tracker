@@ -36,6 +36,7 @@ import {
   utcDay,
   voidTask,
 } from './scoring.js';
+import { buildReport, reportLabel } from './report.js';
 import {
   addMember,
   backdateMembership,
@@ -778,6 +779,50 @@ async function adminSettings(db, message, { settings, now }) {
   });
 }
 
+async function adminReport(db, message, args, { settings, now }) {
+  let range;
+  let label;
+  if (!args[0]) {
+    const today = utcDay(now);
+    const month = today.slice(0, 7);
+    range = { startDay: `${month}-01`, endDayExclusive: addDays(today, 1) };
+    label = month;
+  } else {
+    range = parseRange(args[0], now);
+    if (!range) {
+      await send(db, {
+        chatId: message.chat.id,
+        text: 'Use /report with no argument, YYYY-MM, YYYY-MM-DD, or YYYY-MM-DD..YYYY-MM-DD.',
+        dedupeKey: `cmd:${message.chat.id}:${message.message_id}:report-bad`,
+        now,
+      });
+      return;
+    }
+    label = reportLabel(range);
+  }
+  const report = await buildReport(db, {
+    startDay: range.startDay,
+    endDayExclusive: range.endDayExclusive,
+    rangeLabel: label,
+    settings,
+  });
+  if (report.tooLong) {
+    await send(db, {
+      chatId: message.chat.id,
+      text: 'Report is too long for one Telegram message. Narrow the range.',
+      dedupeKey: `cmd:${message.chat.id}:${message.message_id}:report-long`,
+      now,
+    });
+    return;
+  }
+  await send(db, {
+    chatId: message.chat.id,
+    text: report.text,
+    dedupeKey: `cmd:${message.chat.id}:${message.message_id}:report`,
+    now,
+  });
+}
+
 async function adminStatus(db, message, { now, telegram }) {
   const stateRows = await db.all('SELECT key, value FROM bot_state');
   const state = Object.fromEntries(stateRows.map((row) => [row.key, row.value]));
@@ -1148,7 +1193,7 @@ function adminHelp() {
 /uncomplete @user|id &lt;task-link&gt; [reason]
 /duplicates   /override &lt;reply-link&gt; [reason]
 /unrecognised   /unclassified
-/settings   /status   /backup   /retryfailed
+/report [range]   /settings   /status   /backup   /retryfailed
 /setchat &lt;supergroup-id&gt;
 /topics   /maptopic &lt;topic&gt; &lt;Army&gt;   /setters</pre>`;
 }
@@ -1236,6 +1281,9 @@ async function handleAdminCommand(db, message, parsed, ctx) {
     case 'settings':
       await adminSettings(db, message, ctx);
       return true;
+    case 'report':
+      await adminReport(db, message, args, ctx);
+      return true;
     case 'status':
       await adminStatus(db, message, ctx);
       return true;
@@ -1274,7 +1322,7 @@ export async function handlePrivateCommand(db, message, ctx) {
     'admin', 'members', 'unlinked', 'member', 'addmember', 'remove', 'restore',
     'relink', 'editmember', 'erase', 'missed', 'audit', 'tasks', 'void', 'undo',
     'complete', 'uncomplete', 'duplicates', 'override', 'unrecognised', 'unclassified',
-    'settings', 'status', 'backup', 'retryfailed', 'setchat', 'topics', 'maptopic', 'setters',
+    'report', 'settings', 'status', 'backup', 'retryfailed', 'setchat', 'topics', 'maptopic', 'setters',
   ]);
 
   if (!admin && memberCommands.has(parsed.command)) {

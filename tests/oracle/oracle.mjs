@@ -168,6 +168,63 @@ export function oracleArmyRows(model, armyId, startDay, endDayExclusive, setting
   return [...rows.values()].sort((a, b) => a.member_id - b.member_id);
 }
 
+function oneDecimalPercent(tenths) {
+  return `${Math.floor(tenths / 10)}.${tenths % 10}%`;
+}
+
+function meanPercentOfRows(rows) {
+  const withTasks = rows.filter((row) => row.eligible > 0);
+  if (withTasks.length === 0) return 'no tasks';
+  const mean = withTasks.reduce((sum, row) => sum + (row.counted / row.eligible) * 100, 0)
+    / withTasks.length;
+  return oneDecimalPercent(Math.floor(mean * 10 + 0.5));
+}
+
+function armyAverageOfRows(rows, mode) {
+  const withTasks = rows.filter((row) => row.eligible > 0);
+  if (withTasks.length === 0) return 'no tasks';
+  if (mode === 'overall') {
+    const counted = withTasks.reduce((sum, row) => sum + row.counted, 0);
+    const eligible = withTasks.reduce((sum, row) => sum + row.eligible, 0);
+    return oneDecimalPercent(Math.floor((counted * 2000 + eligible) / (2 * eligible)));
+  }
+  return meanPercentOfRows(withTasks);
+}
+
+/** The numbers a /report for these dates should show, per SPEC. */
+export function oracleReport(model, startDay, endDayExclusive, settings) {
+  const names = ['Global', 'Vietnamese', 'Persian', 'Turkish', 'CIS'];
+  const rowsForTotal = [];
+  const armies = [];
+  let totalTasks = 0;
+  for (let index = 0; index < names.length; index += 1) {
+    const armyId = index + 1;
+    const tasks = model.tasks.filter((task) => (
+      task.armyId === armyId
+      && isTaskActive(task)
+      && task.postedDay >= startDay
+      && task.postedDay < endDayExclusive
+    ));
+    const rows = oracleArmyRows(model, armyId, startDay, endDayExclusive, settings);
+    totalTasks += tasks.length;
+    rowsForTotal.push(...rows);
+    armies.push({
+      id: armyId,
+      name: names[index],
+      tasks: tasks.length,
+      x: tasks.filter((task) => task.type === 'X').length,
+      chat: tasks.filter((task) => task.type === 'CHAT').length,
+      members: rows.length,
+      average: armyAverageOfRows(rows, settings.army_average),
+    });
+  }
+  return {
+    armies,
+    totalTasks,
+    totalAverage: meanPercentOfRows(rowsForTotal),
+  };
+}
+
 /** Overall member score across all Armies, with the X/CHAT split. */
 export function oracleMemberScore(model, memberId, startDay, endDayExclusive, settings) {
   const member = model.members.find((item) => item.id === memberId);

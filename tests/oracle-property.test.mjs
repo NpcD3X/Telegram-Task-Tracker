@@ -10,7 +10,8 @@ import { sqliteAdapter } from '../src/db.js';
 import { addDays, getMemberScore, getScoreRows } from '../src/scoring.js';
 import { classifyTask, parseLink } from '../src/links.js';
 import { normaliseSettings } from '../src/settings.js';
-import { oracleArmyRows, oracleMemberScore } from './oracle/oracle.mjs';
+import { oracleArmyRows, oracleMemberScore, oracleReport } from './oracle/oracle.mjs';
+import { buildReport } from '../src/report.js';
 
 const DEFAULT_SEED = 0xA11CE2026;
 const DEFAULT_SCENARIOS = 1200;
@@ -448,6 +449,44 @@ test(`the real SQL score matches the SPEC oracle (${SCENARIOS} scenarios, seed $
 test('the real SQL also matches the oracle on two more CI seeds', async () => {
   for (const seed of EXTRA_SEEDS) {
     await runPropertySuite(seed, EXTRA_SCENARIOS);
+  }
+});
+
+test('report numbers match the oracle on 60 scenarios', async () => {
+  for (let index = 0; index < 60; index += 1) {
+    const scenario = buildScenario(SEED, index);
+    const db = openTestDb();
+    try {
+      const adapter = await insertScenario(db, scenario);
+      for (const range of ranges) {
+        const actual = await buildReport(adapter, {
+          startDay: range.startDay,
+          endDayExclusive: range.endDayExclusive,
+          rangeLabel: range.label,
+          settings: scenario.settings,
+        });
+        const expected = oracleReport(
+          scenario, range.startDay, range.endDayExclusive, scenario.settings,
+        );
+        assert.deepEqual(
+          {
+            armies: actual.armies.map((army) => ({
+              id: army.id, name: army.name, tasks: army.tasks, x: army.x, chat: army.chat,
+              members: army.members, average: army.average,
+            })),
+            totalTasks: actual.totalTasks,
+            totalAverage: actual.totalAverage,
+          },
+          expected,
+          `seed ${seedLabel(SEED)} report scenario ${index} range ${range.label}`,
+        );
+      }
+    } catch (error) {
+      if (error?.message?.includes(`seed ${seedLabel(SEED)}`)) throw error;
+      throw new Error(`seed ${seedLabel(SEED)} report scenario ${index}: ${error?.message ?? error}`);
+    } finally {
+      db.close();
+    }
   }
 });
 

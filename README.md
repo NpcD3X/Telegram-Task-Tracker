@@ -328,6 +328,7 @@ Admin commands are private-chat only. Everyone else is ignored.
 | `/unrecognised`, `/unclassified` | Flagged task and reply lists |
 | `/settings` | Tunable settings with buttons |
 | `/status` | Last update/cron/digest/health/backup, counts, webhook, database size |
+| `/report [range]` | One live summary of all five Armies; default this month so far |
 | `/backup` | Queue a whole-database JSON file to the admin |
 | `/retryfailed` | Replay failed updates |
 
@@ -360,6 +361,10 @@ cron, obeys 429 `Retry-After`, keeps permanent failures visible in `/status`, an
 does not delete an unsent notice. The bot must be allowed to post in the topic.
 
 ## Backups
+
+`/report` is a manual, admin-private summary. It uses the same score rows as
+`/score`, shows every Army in seed order, defaults to this month so far, accepts the
+same month/day/range arguments, sends one message and never runs on a cron.
 
 `/backup` queues a JSON document containing every table. The next cron run sends it
 to the admin who asked, usually within a minute. A weekly backup is queued to the
