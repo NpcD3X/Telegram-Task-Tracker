@@ -855,6 +855,21 @@ async function adminStatus(db, message, { now, telegram }) {
       webhook = 'unavailable';
     }
   }
+  const groupRow = await db.get("SELECT value FROM settings WHERE key = 'supergroup_chat_id'");
+  const topicCount = Number((await db.get('SELECT COUNT(*) AS n FROM army_topics'))?.n ?? 0);
+  const armyCount = Number((await db.get('SELECT COUNT(*) AS n FROM armies'))?.n ?? 0);
+  const setterCount = Number((await db.get('SELECT COUNT(*) AS n FROM setters'))?.n ?? 0);
+  const hasGroup = Boolean(groupRow?.value);
+  const todo = [];
+  if (!hasGroup) todo.push('group not set (/setchat)');
+  if (hasGroup && topicCount === 0) todo.push('no topics mapped (/maptopic)');
+  if (setterCount === 0) todo.push('no setters (/setters add)');
+  if (Number(counts.members) === 0) todo.push('no members loaded');
+  if (Number(counts.failed_updates) > 0) todo.push(`${counts.failed_updates} failed update(s)`);
+  if (Number(outbox.count) > 20) todo.push(`${outbox.count} unsent messages`);
+  if (webhook.startsWith('last error')) todo.push('webhook reported an error');
+  if (webhook.startsWith('unavailable')) todo.push('webhook not readable');
+  const verdict = todo.length === 0 ? 'OK' : `needs attention: ${todo.join('; ')}`;
   const mb = size / (1024 * 1024);
   const percent = size / (500 * 1024 * 1024) * 100;
   const warning = size >= 350 * 1024 * 1024;
@@ -883,8 +898,10 @@ Memberships: ${counts.memberships}
 Open failed updates: ${counts.failed_updates}
 Unsent outbox: ${outbox.count}
 Messages in group chat: ${(await currentSettings(db)).chat_messages_enabled ? 'on' : 'OFF (nothing is sent to groups)'}
+Group: ${hasGroup ? 'set' : 'NOT set'} · topics ${topicCount}/${armyCount} · setters ${setterCount}
 Webhook: ${escapeHtml(webhook)}
-Database: ${mb.toFixed(1)} MB of 500 MB (${percent.toFixed(1)}%)</pre>`,
+Database: ${mb.toFixed(1)} MB of 500 MB (${percent.toFixed(1)}%)
+Check: ${escapeHtml(verdict)}</pre>`,
   ];
   if (warning) lines.push('⚠️ Database is at or above 70% of the free 500 MB limit.');
   await send(db, {

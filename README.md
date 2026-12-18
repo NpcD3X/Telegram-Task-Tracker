@@ -344,7 +344,7 @@ Non-admins still get the normal `/start` score.
 | `/duplicates`, `/override <reply-link> [reason]` | Duplicate list and override |
 | `/unrecognised`, `/unclassified` | Flagged task and reply lists |
 | `/settings` | Tunable settings with buttons |
-| `/status` | Last update/cron/digest/health/backup, counts, webhook, database size |
+| `/status` | Last update/cron/digest/health/backup, counts, webhook, database size, group/topic/setter setup, and a final Check line (OK, or what needs attention) |
 | `/report [range]` | One live summary of all five Armies; default this month so far |
 | `/backup` | Queue a whole-database JSON file to the admin |
 | `/retryfailed` | Replay failed updates |
