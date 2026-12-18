@@ -308,6 +308,20 @@ capped at 366 days, so one member cannot read years of history repeatedly.
 
 Admin commands are private-chat only. Everyone else is ignored.
 
+### Admin menu
+
+An admin who sends `/start` or `/menu` in a private chat gets buttons instead of
+typing commands:
+
+- **Member scores**: choose an Army, then this month, last month or the last 7
+  days, then read the table (40 members per page).
+- **Member management**: list members (10 per page), add, remove or edit. Adding,
+  removing and editing show the exact command to send, and tapping a member opens
+  their card.
+
+Every screen has a Back button. The menu only reads; it changes nothing by itself.
+Non-admins still get the normal `/start` score.
+
 | Command | What it does |
 | --- | --- |
 | `/admin`, `/help` | The command list |
