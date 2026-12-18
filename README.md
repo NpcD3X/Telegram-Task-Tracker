@@ -387,6 +387,11 @@ same month/day/range arguments, sends one message and never runs on a cron.
 to the admin who asked, usually within a minute. A weekly backup is queued to the
 first admin on Monday at 00:30 UTC.
 
+**Hard rule: no real Telegram usernames, X accounts, Telegram ids or member lists in
+this repository, ever.** Not in code, tests, docs, examples, issues or pull requests.
+Use made-up names such as `user_a` and `x_a`. `tests/no-real-accounts.test.mjs` fails
+the build if a real-looking X link, roster row or tracked `private/` file appears.
+
 Real exports, old score tables and local databases belong in `private/` or
 `local-data/`, both ignored; the tools refuse a repository path outside those
 folders. The backup includes member ids, usernames, links, audit rows and raw failed
