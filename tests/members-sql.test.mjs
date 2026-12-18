@@ -49,9 +49,9 @@ test('bulk member SQL applies the same membership rules as addMember', async () 
     const text = `username,x_username,army,join_day
 @user_a,,Persian,2026-06-10
 1002,,Global,2026-06-01
-@user_b,x_b,CIS,2026-06-15`;
+@user_b,x_b,Russian,2026-06-15`;
     const entries = parseMemberList(text);
-    assert.deepEqual(entries.map((entry) => entry.army), ['Persian', 'Global', 'CIS']);
+    assert.deepEqual(entries.map((entry) => entry.army), ['Persian', 'Global', 'Russian']);
     const generated = buildMemberSql(entries, { now: NOW });
     const statements = generated.replace(/^--.*$/gm, '');
     assert.doesNotMatch(statements, /^\s*BEGIN\b/m);
@@ -63,7 +63,7 @@ test('bulk member SQL applies the same membership rules as addMember', async () 
         userId: entry.userId,
         username: entry.username,
         xUsername: entry.xUsername,
-        armyId: { Persian: 3, Global: 1, CIS: 5 }[entry.army],
+        armyId: { Persian: 3, Global: 1, Russian: 5 }[entry.army],
         joinDay: entry.joinDay,
         actorUserId: 1,
         now: NOW,
@@ -93,7 +93,7 @@ test('bulk member SQL handles spaces, comments and an id-only member', async () 
     const entries = parseMemberList(`
       # synthetic list
       1003 Global 2026-06-01
-      @user_c CIS 2026-06-02
+      @user_c Russian 2026-06-02
     `);
     assert.deepEqual(entries.map((entry) => entry.userId), [1003, null]);
     db.exec(buildMemberSql(entries, { now: NOW }));
@@ -123,7 +123,7 @@ test('bulk SQL warns on duplicate ids or usernames and counts entries per Army',
   const entries = parseMemberList(`
 @user_a,,Persian,2026-06-01
 1002,,Global,2026-06-01
-@user_a,,CIS,2026-06-02
+@user_a,,Russian,2026-06-02
 1002,,Turkish,2026-06-03
 `);
   const warnings = duplicateWarnings(entries);
@@ -135,7 +135,7 @@ test('bulk SQL warns on duplicate ids or usernames and counts entries per Army',
     { army: 'Vietnamese', count: 0 },
     { army: 'Persian', count: 1 },
     { army: 'Turkish', count: 1 },
-    { army: 'CIS', count: 1 },
+    { army: 'Russian', count: 1 },
   ]);
 });
 

@@ -39,7 +39,7 @@ The full source of truth is [docs/SPEC.md](docs/SPEC.md). This is the short vers
 ### Vocabulary
 
 - **Army** — one topic of the supergroup, one team. The five seeded names are
-  Global, Vietnamese, Persian, Turkish and CIS. The topic-to-Army mapping is stored
+  Global, Vietnamese, Persian, Turkish and Russian. The topic-to-Army mapping is stored
   in the database and editable by admins; it is not hard-coded.
 - **Setter** — a Telegram user id in the setters table. A setter message with a link
   in a tracked topic is a task.

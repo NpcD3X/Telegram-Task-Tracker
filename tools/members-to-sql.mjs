@@ -21,7 +21,7 @@ import { cleanUsername, cleanXUsername } from '../src/members.js';
 import { isValidDay } from '../src/scoring.js';
 import { assertPrivatePath, parseCli } from './lib.mjs';
 
-export const SEEDED_ARMIES = ['Global', 'Vietnamese', 'Persian', 'Turkish', 'CIS'];
+export const SEEDED_ARMIES = ['Global', 'Vietnamese', 'Persian', 'Turkish', 'Russian'];
 const ARMY_BY_NAME = new Map(SEEDED_ARMIES.map((name) => [name.toLowerCase(), name]));
 
 function parseCsvLine(line) {

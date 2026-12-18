@@ -73,12 +73,12 @@ test('/report summarises all five Armies from the same score rows as /score', as
     assert.match(report, /Army: Vietnamese\nTasks: 1 \(X: 1, Chat: 0\)/);
     assert.match(report, /Army: Persian\nTasks: 2 \(X: 2, Chat: 0\)/);
     assert.match(report, /Army: Turkish\nTasks: 0 \(X: 0, Chat: 0\)\nMembers tracked: 0\nAverage score: no tasks/);
-    assert.match(report, /Army: CIS\nTasks: 0/);
+    assert.match(report, /Army: Russian\nTasks: 0/);
     assert.match(report, /Total tasks: 6/);
     assert.ok(report.length < 4096);
 
     const settings = await readSettings(world.adapter);
-    for (const [armyId, name] of [[1, 'Global'], [2, 'Vietnamese'], [3, 'Persian'], [4, 'Turkish'], [5, 'CIS']]) {
+    for (const [armyId, name] of [[1, 'Global'], [2, 'Vietnamese'], [3, 'Persian'], [4, 'Turkish'], [5, 'Russian']]) {
       const rows = await getScoreRows(world.adapter, { armyId, ...JUNE, settings });
       const tasks = await getArmyTaskCounts(world.adapter, { armyId, ...JUNE });
       const score = await command(world, `/score ${name} 2026-06`, { messageId: 920 + armyId });

@@ -193,7 +193,7 @@ function armyAverageOfRows(rows, mode) {
 
 /** The numbers a /report for these dates should show, per SPEC. */
 export function oracleReport(model, startDay, endDayExclusive, settings) {
-  const names = ['Global', 'Vietnamese', 'Persian', 'Turkish', 'CIS'];
+  const names = ['Global', 'Vietnamese', 'Persian', 'Turkish', 'Russian'];
   const rowsForTotal = [];
   const armies = [];
   let totalTasks = 0;
