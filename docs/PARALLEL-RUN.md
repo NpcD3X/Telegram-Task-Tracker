@@ -39,7 +39,7 @@ node tools/import-telegram-export.mjs \
   --export private/result.json \
   --db private/tasks-local.sqlite \
   --map 101=Global --map 102=Vietnamese --map 103=Persian \
-  --map 104=Turkish --map 105=CIS \
+  --map 104=Turkish --map 105=Russian \
   --setter 900
 ```
 

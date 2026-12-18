@@ -377,7 +377,7 @@ flagged duplicates list with override; unrecognised tasks and "replies with link
 could not classify" lists; settings screen for the tunable settings; `/status`;
 `/backup` sends the whole database as a JSON file to the admin (also weekly by cron);
 `/report [range]` sends one live summary message for all five Armies in seed order
-(Global, Vietnamese, Persian, Turkish, CIS).
+(Global, Vietnamese, Persian, Turkish, Russian).
 
 `/report` is manual only: no cron, no automatic send, no file. Its default period is
 this month so far. The argument is the same parser as `/score` (month, day, or

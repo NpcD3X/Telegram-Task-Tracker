@@ -123,7 +123,7 @@ test('scores flow: Army, timeframe, table, with a Back button at every step', as
   try {
     await prepareSupergroup(world);
     const armies = await press(world, 'k:s');
-    assert.deepEqual(labels(armies.edit).slice(0, 5).sort(), ['CIS', 'Global', 'Persian', 'Turkish', 'Vietnamese']);
+    assert.deepEqual(labels(armies.edit).slice(0, 5).sort(), ['Global', 'Persian', 'Russian', 'Turkish', 'Vietnamese']);
     assert.equal(dataOf(armies.edit).at(-1), 'k:h', 'main menu button');
 
     const globalId = (await world.adapter.get("SELECT id FROM armies WHERE name = 'Global'")).id;

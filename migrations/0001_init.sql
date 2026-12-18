@@ -30,7 +30,7 @@ INSERT INTO armies (id, name) VALUES
   (2, 'Vietnamese'),
   (3, 'Persian'),
   (4, 'Turkish'),
-  (5, 'CIS');
+  (5, 'Russian');
 
 CREATE TABLE army_topics (
   chat_id INTEGER NOT NULL,
