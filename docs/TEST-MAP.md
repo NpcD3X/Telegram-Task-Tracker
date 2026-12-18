@@ -24,6 +24,7 @@ the real SQL on `node:sqlite`; no database is mocked.
 | Bot behaviour and buttons | `tests/commands.test.mjs`: member home, `/outstanding` pages, throttle, range cap, admin screens, non-admin rejection, settings, void, manual, `/task`, status including last daily jobs, backup, cron, outbox, callback sizes; `tests/report.test.mjs`: `/report` numbers match `/score`, all five Armies, no-task Army, mid-join/removal/void, month/range/day/invalid, admin-only, message length; `tests/oracle-property.test.mjs`: report numbers match the oracle on 60 scenarios |
 | Platform, webhook secret, idempotency | `tests/webhook-request.test.mjs` (secret, non-POST, duplicate updates); `tests/scaffold.test.mjs` (Node 22 SQLite, zero dependencies) |
 | Security, admin-only | `tests/commands.test.mjs`: "non-admins cannot reach admin screens or callbacks"; `tests/webhook-request.test.mjs`: "the webhook rejects a wrong or missing secret" |
+| No real accounts | `tests/no-real-accounts.test.mjs`: no tracked `private/` or `local-data/` files, no real X/Twitter links (made-up handles only), no member roster rows |
 | Parallel-run tools | `tests/importer.test.mjs`: import, verifier, parse lines, importer/webhook parity; `tests/members-sql.test.mjs`: bulk SQL matches `/addmember`, unknown-Army line errors, duplicate warnings, per-Army counts and verification query; `tests/members-sql.test.mjs`: private-path guard |
 
 ## Settings
