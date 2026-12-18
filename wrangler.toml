@@ -11,6 +11,13 @@ name = "telegram-task-tracker"
 main = "src/index.js"
 compatibility_date = "2026-12-16"
 
+# Workers Logs: request and cron invocation logs only. The code writes no
+# console output, so no message text, usernames or links are logged. Free plan
+# includes a daily event allowance; check the Cloudflare limits page.
+[observability]
+enabled = true
+head_sampling_rate = 1
+
 [triggers]
 # One cron trigger, every minute. The dispatcher decides what to run.
 crons = ["* * * * *"]
