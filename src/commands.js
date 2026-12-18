@@ -1177,7 +1177,8 @@ async function adminSetters(db, message, args, { now }) {
 
 function adminHelp() {
   return `<b>Admin</b>
-<pre>/members [page]
+<pre>/start or /menu   button menu: scores and members
+/members [page]
 /unlinked
 /addmember &lt;Army&gt; [join-day] + lines
 /member @user|id
@@ -1339,6 +1340,14 @@ export async function handlePrivateCommand(db, message, ctx) {
     }
   }
 
+  if (admin && (parsed.command === 'start' || parsed.command === 'menu')) {
+    const screen = menuHome();
+    await send(db, {
+      chatId: message.chat.id, text: screen.text, keyboard: screen.keyboard,
+      dedupeKey: `cmd:${message.chat.id}:${message.message_id}:menu`, now: ctx.now,
+    });
+    return true;
+  }
   if (parsed.command === 'start' || parsed.command === 'month') {
     await memberHome(db, message, ctx);
     return true;
@@ -1518,6 +1527,209 @@ async function editSettingsMessage(db, callback, key, value, ctx) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Admin button menu: /start (or /menu) in a private chat with an admin.
+//
+// Every screen edits the same message in place. Callback data is `k:<screen>`
+// and stays well under 64 bytes. The menu only reads data or shows how to type
+// a command; the actual changes still go through the existing commands and
+// buttons, so their checks and audit entries are unchanged.
+//   k:h                      main menu
+//   k:s                      scores: choose an Army
+//   k:t:<army>               scores: choose a timeframe
+//   k:r:<army>:<code>:<page> scores: the table (code m = this month,
+//                            p = last month, w = last 7 days)
+//   k:g                      member management
+//   k:l:<page>               list members
+//   k:a / k:d / k:e          how to add / remove / edit a member
+
+const MENU_SCORE_PAGE = 40;
+const MENU_MEMBER_PAGE = 10;
+
+const MENU_MAIN = { text: 'Main menu', callback_data: 'k:h' };
+
+function menuNav(backData) {
+  const row = [];
+  if (backData) row.push({ text: '⬅ Back', callback_data: backData });
+  row.push({ text: '🏠 Main menu', callback_data: 'k:h' });
+  return row;
+}
+
+function menuHome() {
+  return {
+    text: '<b>Admin menu</b>\nChoose what you want to do.',
+    keyboard: [
+      [{ text: '📊 Member scores', callback_data: 'k:s' }],
+      [{ text: '👥 Member management', callback_data: 'k:g' }],
+    ],
+  };
+}
+
+async function menuArmyScreen(db) {
+  const armies = await listArmies(db);
+  const rows = armies.map((army) => [{ text: army.name, callback_data: `k:t:${army.id}` }]);
+  rows.push([MENU_MAIN]);
+  return { text: '<b>Member scores</b>\nChoose an Army.', keyboard: rows };
+}
+
+async function menuTimeframeScreen(db, armyId) {
+  const army = await db.get('SELECT * FROM armies WHERE id = ?', [armyId]);
+  if (!army) return null;
+  return {
+    text: `<b>${escapeHtml(army.name)} Army</b>\nChoose a timeframe.`,
+    keyboard: [
+      [{ text: 'This month', callback_data: `k:r:${army.id}:m:1` }],
+      [{ text: 'Last month', callback_data: `k:r:${army.id}:p:1` }],
+      [{ text: 'Last 7 days', callback_data: `k:r:${army.id}:w:1` }],
+      menuNav('k:s'),
+    ],
+  };
+}
+
+function menuRange(code, now) {
+  const today = utcDay(now);
+  if (code === 'm') return parseRange('this month', now);
+  if (code === 'p') {
+    const lastDayOfPreviousMonth = addDays(`${today.slice(0, 7)}-01`, -1);
+    return parseRange(lastDayOfPreviousMonth.slice(0, 7), now);
+  }
+  if (code === 'w') {
+    const start = addDays(today, -6);
+    return { startDay: start, endDayExclusive: addDays(today, 1), label: `last 7 days (${start}..${today})` };
+  }
+  return null;
+}
+
+async function menuScoreScreen(db, armyId, code, page, { settings, now }) {
+  const army = await db.get('SELECT * FROM armies WHERE id = ?', [armyId]);
+  const range = menuRange(code, now);
+  if (!army || !range) return null;
+  const rows = rankRows(await getScoreRows(db, {
+    armyId: army.id, startDay: range.startDay, endDayExclusive: range.endDayExclusive, settings,
+  }));
+  const totalPages = Math.max(1, Math.ceil(rows.length / MENU_SCORE_PAGE));
+  const current = Math.min(Math.max(1, page), totalPages);
+  const slice = rows.slice((current - 1) * MENU_SCORE_PAGE, current * MENU_SCORE_PAGE);
+  const title = `${army.name} Army — ${range.label}`;
+  const text = rows.length === 0
+    ? `<b>${escapeHtml(title)}</b>\nNo members are tracked in this range.`
+    : `${scoreTable(slice, title, armyAverage(rows, settings.army_average))}\nMembers: ${rows.length} · Page ${current}/${totalPages}`;
+  const keyboardRows = [];
+  if (totalPages > 1) {
+    const nav = [];
+    if (current > 1) nav.push({ text: '◀ Prev', callback_data: `k:r:${army.id}:${code}:${current - 1}` });
+    if (current < totalPages) nav.push({ text: 'Next ▶', callback_data: `k:r:${army.id}:${code}:${current + 1}` });
+    keyboardRows.push(nav);
+  }
+  keyboardRows.push(menuNav(`k:t:${army.id}`));
+  return { text, keyboard: keyboardRows };
+}
+
+function menuManagementScreen() {
+  return {
+    text: '<b>Member management</b>',
+    keyboard: [
+      [{ text: '📋 List members', callback_data: 'k:l:1' }],
+      [{ text: '➕ Add member', callback_data: 'k:a' }],
+      [{ text: '➖ Remove member', callback_data: 'k:d' }],
+      [{ text: '✏️ Edit member', callback_data: 'k:e' }],
+      [MENU_MAIN],
+    ],
+  };
+}
+
+async function menuMemberListScreen(db, page) {
+  const members = await listMembers(db);
+  const totalPages = Math.max(1, Math.ceil(members.length / MENU_MEMBER_PAGE));
+  const current = Math.min(Math.max(1, page), totalPages);
+  const slice = members.slice((current - 1) * MENU_MEMBER_PAGE, current * MENU_MEMBER_PAGE);
+  const lines = [`<b>Members</b> (${members.length})`];
+  const rows = [];
+  if (slice.length === 0) lines.push('None yet.');
+  for (const member of slice) {
+    const linked = member.user_id === null ? 'unlinked' : `id ${member.user_id}`;
+    lines.push(
+      `${escapeHtml(displayName(member))} — ${escapeHtml(linked)} — ${escapeHtml(member.army_name ?? 'no Army')} — ${escapeHtml(member.active_from_day ?? '')}${member.active_to_day ? `..${escapeHtml(member.active_to_day)}` : ''}`,
+    );
+    rows.push([{ text: displayName(member).slice(0, 40), callback_data: `m:${member.id}` }]);
+  }
+  lines.push(`Page ${current}/${totalPages}. Tap a name for its card (audit, remove, restore).`);
+  if (totalPages > 1) {
+    const nav = [];
+    if (current > 1) nav.push({ text: '◀ Prev', callback_data: `k:l:${current - 1}` });
+    if (current < totalPages) nav.push({ text: 'Next ▶', callback_data: `k:l:${current + 1}` });
+    rows.push(nav);
+  }
+  rows.push(menuNav('k:g'));
+  return { text: lines.join('\n'), keyboard: rows };
+}
+
+async function menuHowToScreen(db, kind) {
+  const armies = (await listArmies(db)).map((army) => army.name).join(', ');
+  let text;
+  let extra = [];
+  if (kind === 'a') {
+    text = `<b>Add member</b>
+Send one message like this (first line: Army and join day; then one person per line, optional X name after it, up to 8 lines):
+<pre>/addmember Persian 2026-12-01
+@username1
+@username2 theirXname
+123456789</pre>
+Armies: ${escapeHtml(armies)}.
+For a long list, ask for the bulk loader instead.`;
+  } else if (kind === 'd') {
+    text = `<b>Remove member</b>
+Open <b>List members</b>, tap the person, then <b>Remove today</b> (or <b>Restore</b> to undo). Or send:
+<pre>/remove @username 2026-12-17</pre>
+The day is optional; the default is today. Their past scores stay.`;
+    extra = [[{ text: '📋 List members', callback_data: 'k:l:1' }]];
+  } else {
+    text = `<b>Edit member</b>
+Send one of these:
+<pre>/editmember @username x theirXname
+/editmember @username army Turkish
+/editmember @username join 2026-12-01</pre>
+To link a member to a new Telegram id use /relink @username newId.`;
+  }
+  return { text, keyboard: [...extra, menuNav('k:g')] };
+}
+
+async function menuScreen(db, parts, ctx) {
+  const [screen, a, b, c] = parts;
+  switch (screen) {
+    case 'h': return menuHome();
+    case 's': return menuArmyScreen(db);
+    case 't': return menuTimeframeScreen(db, Number(a));
+    case 'r': return menuScoreScreen(db, Number(a), b, Number(c) || 1, ctx);
+    case 'g': return menuManagementScreen();
+    case 'l': return menuMemberListScreen(db, Number(a) || 1);
+    case 'a':
+    case 'd':
+    case 'e': return menuHowToScreen(db, screen);
+    default: return null;
+  }
+}
+
+async function editMenu(db, callback, screen, ctx) {
+  const chatId = callback.message?.chat?.id;
+  const messageId = callback.message?.message_id;
+  if (!chatId || !messageId) return;
+  const text = screen.text.length > 3900 ? `${screen.text.slice(0, 3860)}\n… (shortened)` : screen.text;
+  await enqueueOutbox(db, {
+    method: 'editMessageText',
+    params: {
+      chat_id: chatId,
+      message_id: messageId,
+      text,
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: screen.keyboard },
+    },
+    dedupeKey: `menu-edit:${callback.id}`,
+    sendAfter: ctx.now,
+    now: ctx.now,
+  });
+}
+
 /** Handle one callback_query. Every admin action re-checks the clicker. */
 export async function handleCallback(db, callback, ctx) {
   const userId = callback.from?.id;
@@ -1528,6 +1740,17 @@ export async function handleCallback(db, callback, ctx) {
   }
   const [action, ...parts] = data.split(':');
   const chatId = callback.message?.chat?.id;
+
+  if (action === 'k') {
+    const screen = await menuScreen(db, parts, ctx);
+    if (!screen) {
+      await answerCallback(db, callback.id, 'Not available.', ctx.now);
+      return;
+    }
+    await editMenu(db, callback, screen, ctx);
+    await answerCallback(db, callback.id, undefined, ctx.now);
+    return;
+  }
 
   if (action === 's') {
     const key = SHORT_TO_SETTING[parts[0]];
