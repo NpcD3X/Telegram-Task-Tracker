@@ -43,7 +43,7 @@ async function counts(world, name) {
   });
 }
 
-test('a setter task in a tracked topic is stored and the setter gets a receipt', async () => {
+test('a setter task in a tracked topic is stored and sends no per-task message', async () => {
   const world = await makeWorld({ members: [] });
   try {
     await prepareSupergroup(world, { armyId: 3, topicId: 101 });
@@ -61,15 +61,7 @@ test('a setter task in a tracked topic is stored and the setter gets a receipt',
     assert.equal(task.army_id, 3);
     assert.equal(task.type, 'X');
     assert.equal(task.posted_day, '2026-06-01');
-    const queued = await outbox(world);
-    const receipt = queued.find((row) => row.dedupe_key?.startsWith('setter-receipt:'));
-    assert.ok(receipt);
-    const params = JSON.parse(receipt.params_json);
-    assert.equal(params.chat_id, SETTER_ID);
-    assert.equal(
-      params.text,
-      'Recorded: Persian Army, X task, 09:14 UTC, https://x.com/setter/status/123',
-    );
+    assert.equal((await outbox(world)).length, 0, 'receipts are one daily summary, not one message per task');
   } finally {
     world.close();
   }
@@ -466,30 +458,7 @@ test('voiding the earlier use edits the old notice to counted', async () => {
   }
 });
 
-test('a retry after a partial write still sends the missing receipt, once', async () => {
-  const world = await makeWorld({ members: [] });
-  try {
-    await prepareSupergroup(world);
-    const update = messageUpdate({
-      messageId: 505, fromId: SETTER_ID, text: 'https://x.com/setter/status/1',
-    });
-    // Simulate a task row written before the receipt failed.
-    await world.adapter.run(
-      `INSERT INTO tasks (chat_id, message_id, topic_id, army_id, setter_id, posted_at, posted_day, type, created_at)
-       VALUES (?, 505, 101, 1, ?, ?, '2026-06-01', 'X', ?)`,
-      [CHAT, SETTER_ID, telegramDate('2026-06-01', '10:00:00'), telegramDate('2026-06-01')],
-    );
-    await deliver(world, update);
-    const receipts = await world.adapter.all("SELECT * FROM outbox WHERE dedupe_key LIKE 'setter-receipt:%'");
-    assert.equal(receipts.length, 1);
-    await deliver(world, update);
-    assert.equal((await world.adapter.all("SELECT * FROM outbox WHERE dedupe_key LIKE 'setter-receipt:%'")).length, 1);
-  } finally {
-    world.close();
-  }
-});
-
-test('replaying the same task update is idempotent and sends one receipt', async () => {
+test('replaying the same task update is idempotent', async () => {
   const world = await makeWorld({ members: [] });
   try {
     await prepareSupergroup(world);
@@ -499,8 +468,7 @@ test('replaying the same task update is idempotent and sends one receipt', async
     await deliver(world, update);
     await deliver(world, update);
     assert.equal((await world.adapter.get('SELECT COUNT(*) AS count FROM tasks')).count, 1);
-    const receipts = await world.adapter.all("SELECT * FROM outbox WHERE dedupe_key LIKE 'setter-receipt:%'");
-    assert.equal(receipts.length, 1);
+    assert.equal((await outbox(world)).length, 0);
   } finally {
     world.close();
   }
@@ -525,8 +493,7 @@ test('replaying the same task edit logs one edit', async () => {
     assert.equal(task.type, 'CHAT');
     const audits = await world.adapter.all("SELECT * FROM audit_log WHERE action = 'edit_task'");
     assert.equal(audits.length, 1);
-    const receipts = await world.adapter.all("SELECT * FROM outbox WHERE dedupe_key LIKE 'setter-receipt:%'");
-    assert.equal(receipts.length, 1);
+    assert.equal((await outbox(world)).length, 0);
   } finally {
     world.close();
   }
@@ -694,7 +661,7 @@ test('a reply edit that removes the earlier use edits another member notice', as
   }
 });
 
-test('a task for an Army with no eligible member still records and receipts', async () => {
+test('a task for an Army with no eligible member still records', async () => {
   const world = await makeWorld({ members: [] });
   try {
     await prepareSupergroup(world, { armyId: 5 });
@@ -703,7 +670,7 @@ test('a task for an Army with no eligible member still records and receipts', as
     }));
     const rows = await getScoreRows(world.adapter, { armyId: 5, ...JUNE, settings: world.settings });
     assert.deepEqual(rows, []);
-    assert.equal((await outbox(world)).length, 1);
+    assert.equal((await outbox(world)).length, 0);
   } finally {
     world.close();
   }

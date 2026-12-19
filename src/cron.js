@@ -3,6 +3,7 @@
 // - outbox every minute (about one message per second, budgeted)
 // - daily 00:05 UTC digest of yesterday's tasks
 // - daily 00:10 UTC health check (webhook info and storage)
+// - daily 18:00 UTC receipt: tasks recorded in the last 24 hours, to setters and admins
 // - weekly Monday 00:30 UTC backup
 // - daily 03:00 UTC purge of orphan replies and old failed updates
 
@@ -13,6 +14,7 @@ import {
   enqueueOutbox,
 } from './outbox.js';
 import { purgeOldData } from './store.js';
+import { queueDailyTaskReceipt } from './receipts.js';
 import { addDays, utcDay } from './scoring.js';
 import { escapeHtml } from './telegram.js';
 
@@ -88,7 +90,7 @@ async function health(db, telegram, adminIds, now) {
   if (unsent > 50) issues.push(`${unsent} unsent outbox messages`);
 
   if (issues.length > 0 && adminIds.length > 0) {
-    await enqueueAdminMessages(db, adminIds, `⚠️ Health check:\n${issues.map((line) => `• ${escapeHtml(line)}`).join('\n')}`, {
+    await enqueueAdminMessages(db, adminIds, `Health check:\n${issues.map((line) => `• ${escapeHtml(line)}`).join('\n')}`, {
       dedupePrefix: `health:${utcDay(now)}`,
       now,
     });
@@ -136,6 +138,9 @@ export async function runCron(controller, db, {
   if (hour === 0 && minute === 10) {
     await health(db, telegram, adminIds, seconds);
   }
+  if (hour === 18 && minute === 0) {
+    await queueDailyTaskReceipt(db, { adminIds, now: seconds });
+  }
   if (weekday === 1 && hour === 0 && minute === 30) {
     await weeklyBackup(db, adminIds, seconds);
   }
@@ -153,6 +158,7 @@ export async function runCron(controller, db, {
     at: seconds,
     digest: hour === 0 && minute === 5,
     health: hour === 0 && minute === 10,
+    receipt: hour === 18 && minute === 0,
     backup: weekday === 1 && hour === 0 && minute === 30,
     purge: hour === 3 && minute === 0,
     drained,

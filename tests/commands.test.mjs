@@ -180,8 +180,8 @@ test('admin score, missed, audit and tasks screens are produced', async () => {
 
     await privateCommand(world, '/audit @user_a 2026-06', { messageId: 102 });
     text = (await lastText(world)).text;
-    assert.match(text, /✅/);
-    assert.match(text, /❌/);
+    assert.match(text, /Counted/);
+    assert.match(text, /Not counted/);
     assert.match(text, /X 1\/2|CHAT 0\/0/);
 
     await privateCommand(world, '/tasks Global today', { messageId: 103 });
