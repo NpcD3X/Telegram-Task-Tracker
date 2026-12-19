@@ -1,7 +1,7 @@
 // One cron trigger, one dispatcher. Runs every minute.
 //
 // - outbox every minute (about one message per second, budgeted)
-// - daily 00:05 UTC digest of yesterday's tasks
+// - daily 00:05 UTC digest of yesterday's tasks, then a check for tasks deleted in Telegram
 // - daily 00:10 UTC health check (webhook info and storage)
 // - daily 18:00 UTC receipt: tasks recorded in the last 24 hours, to setters and admins
 // - weekly Monday 00:30 UTC backup
@@ -15,6 +15,7 @@ import {
 } from './outbox.js';
 import { purgeOldData } from './store.js';
 import { queueDailyTaskReceipt } from './receipts.js';
+import { runDeletedCheck } from './probe.js';
 import { addDays, utcDay } from './scoring.js';
 import { escapeHtml } from './telegram.js';
 
@@ -34,7 +35,7 @@ async function getState(db, key) {
   return row?.value ?? null;
 }
 
-async function digest(db, adminIds, now) {
+async function digest(db, adminIds, now, { telegram = null, sleep = null, deletedCheck = false } = {}) {
   const yesterday = addDays(utcDay(now), -1);
   const rows = await db.all(
     `SELECT a.name, COUNT(*) AS count
@@ -52,6 +53,14 @@ async function digest(db, adminIds, now) {
     now,
   });
   await setState(db, 'last_digest_at', now);
+  // Ask Telegram whether yesterday's tasks still exist. A failure here never stops the digest.
+  if (deletedCheck && telegram?.call) {
+    try {
+      await runDeletedCheck(db, telegram, { adminIds, now, sleep });
+    } catch {
+      // The count message above is already queued.
+    }
+  }
 }
 
 async function health(db, telegram, adminIds, now) {
@@ -124,6 +133,7 @@ export async function runCron(controller, db, {
   adminIds = [],
   now = null,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  deletedCheck = true,
 } = {}) {
   const seconds = now ?? Math.floor((controller?.scheduledTime ?? Date.now()) / 1000);
   await setState(db, 'last_cron_at', seconds);
@@ -133,7 +143,7 @@ export async function runCron(controller, db, {
   const weekday = date.getUTCDay();
 
   if (hour === 0 && minute === 5) {
-    await digest(db, adminIds, seconds);
+    await digest(db, adminIds, seconds, { telegram, sleep, deletedCheck });
   }
   if (hour === 0 && minute === 10) {
     await health(db, telegram, adminIds, seconds);

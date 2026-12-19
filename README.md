@@ -328,6 +328,18 @@ typing commands:
   Failures say why (not a setter, hidden sender, no link, wrong topic, other group).
   Up to 4 new tasks are read per message because of the free plan's 50 queries per
   request; send the same message again for the rest.
+- **Deleted tasks**: Telegram never tells a bot that a message was deleted, so a deleted
+  task keeps counting until it is voided. After the 00:05 UTC digest the bot asks Telegram,
+  task by task, whether yesterday's tasks still exist (at most 30 a night, about one a second).
+  If any look deleted, admins get a second message that says so, with a Void button for each.
+  Nothing is voided automatically and the digest counts do not change until you tap Void.
+  The probe sends nothing visible: it asks Telegram to edit the message's buttons, and Telegram
+  answers "can't be edited" for a message that exists and "message to edit not found" for one that
+  is gone. If Telegram rate-limits the bot or the bot cannot see the group, the check stops, flags
+  nothing, and says how many tasks it could not check. `/checkdeleted` runs the same check on demand
+  (up to 20 tasks). Set the variable `DELETED_CHECK=off` to turn the nightly check off.
+  **Not yet verified against real Telegram:** the two answer texts above come from Telegram's known
+  behaviour. Confirm once by deleting a test task and sending `/checkdeleted`.
 
 Every screen has a Back button. The menu only reads; it changes nothing by itself.
 Non-admins still get the normal `/start` score.
@@ -349,6 +361,7 @@ Non-admins still get the normal `/start` score.
 | `/audit @user [range] [page]` | Every eligible task, done/missed, with reason |
 | `/tasks <Army> [today\|week] [page]` | Tasks with a Remove button each |
 | `/void <link>`, `/undo <link>` | Void or undo by pasted link; choices if several |
+| `/checkdeleted [YYYY-MM-DD]` | Ask Telegram now whether the tasks of a UTC day (default yesterday and today) still exist; lists the ones that look deleted with a Void button each |
 | `/complete @user <task-link> [reason]` | Manual completion |
 | `/uncomplete @user <task-link> [reason]` | Remove a manual completion |
 | `/duplicates`, `/override <reply-link> [reason]` | Duplicate list and override |
