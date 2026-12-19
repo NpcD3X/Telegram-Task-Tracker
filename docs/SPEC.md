@@ -401,7 +401,7 @@ so each setter must press Start once; this is documented.
 
 **Cron:** one cron trigger (every minute; the free plan allows 5 cron triggers per
 account, verified in the Cloudflare docs). The dispatcher runs: outbox drain every
-minute, daily 00:05 UTC digest of yesterday's task count per Army to the admins, daily 18:00 UTC summary of tasks recorded in the last 24 hours to setters and admins,
+minute, daily 00:05 UTC digest of yesterday's task count per Army to the admins (followed by a deleted-task check: yesterday's non-voided tasks are probed with `editMessageReplyMarkup`, at most 30, one per 1.1 s; tasks whose message is gone are listed in a second admin message with Void buttons, never voided automatically; `DELETED_CHECK=off` disables it; `/checkdeleted` runs it on demand), daily 18:00 UTC summary of tasks recorded in the last 24 hours to setters and admins,
 daily health check, weekly backup.
 
 Large lists are paginated (4096 character message limit, 64 byte `callback_data`

@@ -61,6 +61,7 @@ import { enqueueOutbox } from './outbox.js';
 import { extractLinks, parseLink } from './links.js';
 import { reconcileNoticesForTask, reconcileReplyNotice, NOTICE_STATUS_LABELS } from './notices.js';
 import { storeTask } from './store.js';
+import { probeTasks, buildDeletedNotice } from './probe.js';
 import { taskTypeLabel } from './receipts.js';
 
 const PAGE = 12;
@@ -1420,7 +1421,37 @@ function adminHelp() {
 /report [range]   /settings   /status   /backup   /retryfailed
 /setchat &lt;supergroup-id&gt;
 /topics   /maptopic &lt;topic&gt; &lt;Army&gt;   /setters
-/addtasks + message links, one per line (add missed tasks)</pre>`;
+/addtasks + message links, one per line (add missed tasks)
+/checkdeleted [YYYY-MM-DD]   (find tasks deleted in Telegram)</pre>`;
+}
+
+/**
+ * "/checkdeleted [YYYY-MM-DD]": ask Telegram now whether the tasks of one UTC day (default: yesterday and
+ * today) still exist, and list the ones that look deleted with a Void button each. Nothing is voided here.
+ */
+const CHECK_NOW_CAP = 20; // the admin waits for this one, so it is smaller than the nightly run
+
+async function adminCheckDeleted(db, message, args, ctx) {
+  const chatId = message.chat.id;
+  const key = (suffix) => `cmd:${chatId}:${message.message_id}:checkdeleted${suffix}`;
+  const asked = String(args[0] ?? '');
+  const today = utcDay(ctx.now);
+  if (asked && !/^\d{4}-\d{2}-\d{2}$/.test(asked)) {
+    await send(db, { chatId, text: 'Use /checkdeleted or /checkdeleted YYYY-MM-DD (a UTC day).', dedupeKey: key('-usage'), now: ctx.now });
+    return;
+  }
+  const days = asked ? [asked] : [addDays(today, -1), today];
+  const sleep = ctx.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const result = await probeTasks(db, ctx.telegram, { days, sleep, cap: CHECK_NOW_CAP });
+  const notice = buildDeletedNotice(result, days);
+  const summary = `Checked ${result.checked} task${result.checked === 1 ? '' : 's'} from ${escapeHtml(days.length > 1 ? `${days[0]} and ${days[1]}` : days[0])}: ${result.missing.length === 0 ? 'none look deleted' : `${result.missing.length} look deleted`}.`;
+  await send(db, {
+    chatId,
+    text: notice ? `${summary}\n${notice.text}` : summary,
+    keyboard: notice?.keyboard?.length ? notice.keyboard : undefined,
+    dedupeKey: key(''),
+    now: ctx.now,
+  });
 }
 
 async function handleAdminCommand(db, message, parsed, ctx) {
@@ -1475,6 +1506,9 @@ async function handleAdminCommand(db, message, parsed, ctx) {
       return true;
     case 'addtasks':
       await adminAddTasks(db, message, ctx);
+      return true;
+    case 'checkdeleted':
+      await adminCheckDeleted(db, message, args, ctx);
       return true;
     case 'audit':
       await adminAudit(db, message, args, ctx);
@@ -1551,7 +1585,7 @@ export async function handlePrivateCommand(db, message, ctx) {
     'relink', 'editmember', 'erase', 'missed', 'audit', 'tasks', 'void', 'undo',
     'complete', 'uncomplete', 'duplicates', 'override', 'unrecognised', 'unclassified',
     'report', 'settings', 'status', 'backup', 'retryfailed', 'setchat', 'topics', 'maptopic', 'setters',
-    'addtasks',
+    'addtasks', 'checkdeleted',
   ]);
 
   if (!admin && memberCommands.has(parsed.command)) {

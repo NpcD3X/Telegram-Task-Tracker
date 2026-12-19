@@ -14,6 +14,21 @@ export function escapeHtml(value) {
 }
 
 /** Public message link for a supergroup message. Returns null when impossible. */
+/**
+ * Turns a Telegram error description into a short whitelisted reason. The text itself is never
+ * kept: it can contain chat titles or user text. 'message_missing' means the message no longer
+ * exists, 'message_present' means it exists but this call was not allowed to change it,
+ * 'chat_unavailable' means the bot cannot see the chat, anything else is 'other'.
+ */
+export function failureReason(description) {
+  const text = String(description ?? '').toLowerCase();
+  if (text.includes('message to edit not found')) return 'message_missing';
+  if (text.includes("can't be edited") || text.includes('message is not modified')) return 'message_present';
+  if (text.includes('chat not found') || text.includes('was kicked') || text.includes('not a member')
+    || text.includes('was blocked')) return 'chat_unavailable';
+  return 'other';
+}
+
 export function messageLink(chatId, messageId, topicId = 0) {
   if (typeof chatId !== 'number' || typeof messageId !== 'number') return null;
   if (chatId >= 0) return null;
@@ -80,7 +95,8 @@ export function makeTelegram(token, fetchImpl = globalThis.fetch) {
         ok: false,
         errorCode: Number(body.error_code ?? response.status ?? 0),
         retryAfter: Number.isFinite(retryAfter) ? Number(retryAfter) : null,
-        // The description is deliberately dropped.
+        // The description is deliberately dropped; only a whitelisted reason is kept.
+        reason: failureReason(body.description),
       };
     },
 
@@ -112,6 +128,11 @@ export function makeTelegram(token, fetchImpl = globalThis.fetch) {
       };
     },
   };
+}
+
+/** A failed Telegram answer for tests: fakeFailure('message_missing'), fakeFailure('other', 429). */
+export function fakeFailure(reason = 'other', errorCode = 400, retryAfter = null) {
+  return { ok: false, errorCode, retryAfter, reason };
 }
 
 export function fakeTelegram({ fail = null, results = [] } = {}) {

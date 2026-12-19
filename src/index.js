@@ -41,6 +41,7 @@ export default {
       telegram: makeTelegram(env.TELEGRAM_BOT_TOKEN),
       adminIds: parseAdminIds(env.ADMIN_IDS),
       now: Math.floor((controller?.scheduledTime ?? Date.now()) / 1000),
+      deletedCheck: String(env.DELETED_CHECK ?? 'on').trim().toLowerCase() !== 'off',
     });
   },
 };

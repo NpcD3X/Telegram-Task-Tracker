@@ -222,7 +222,7 @@ async function handleReply(db, {
 
 /** Process one update. Throws on internal errors; the caller stores it. */
 export async function processUpdate(db, update, {
-  settings, supergroupChatId, adminIds = [], now, telegram = null, retryFailed = null,
+  settings, supergroupChatId, adminIds = [], now, telegram = null, retryFailed = null, sleep = null,
 }) {
   if (!update || typeof update !== 'object') return { handled: false };
 
@@ -244,7 +244,7 @@ export async function processUpdate(db, update, {
 
   if (message.chat?.type === 'private') {
     const handled = await handlePrivateCommand(db, message, {
-      settings, supergroupChatId, adminIds, now, telegram, retryFailed,
+      settings, supergroupChatId, adminIds, now, telegram, retryFailed, sleep,
     });
     return { handled, kind: 'private' };
   }
