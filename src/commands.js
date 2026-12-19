@@ -19,6 +19,7 @@ import {
   countRows,
   displayName,
   findTasksByPastedLink,
+  formatPercent,
   formatScore,
   getMemberAudit,
   getMemberScore,
@@ -60,7 +61,7 @@ import { enqueueOutbox } from './outbox.js';
 import { extractLinks, parseLink } from './links.js';
 import { reconcileNoticesForTask, reconcileReplyNotice, NOTICE_STATUS_LABELS } from './notices.js';
 import { storeTask } from './store.js';
-import { recordSetterReceipt, taskTypeLabel } from './receipts.js';
+import { taskTypeLabel } from './receipts.js';
 
 const PAGE = 12;
 const MEMBER_COMMAND_LIMIT = 10;
@@ -369,8 +370,26 @@ async function memberOutstanding(db, message, args, { settings, now }) {
   });
 }
 
+// Figure space: the same width as a digit in most fonts, so columns of numbers
+// line up even when the app shows the code block in a proportional font.
+const FIGURE_SPACE = '\u2007';
+
+function padLeftFigure(value, width) {
+  const text = String(value);
+  return FIGURE_SPACE.repeat(Math.max(0, width - text.length)) + text;
+}
+
 function scoreTable(rows, rangeLabel, average) {
-  const lines = rows.map((row) => `${pad(escapeHtml(displayName(row)), 22)} ${formatScore(row.counted, row.eligible).padStart(16)}`);
+  const cells = rows.map((row) => ({
+    name: escapeHtml(displayName(row)),
+    percent: row.eligible > 0 ? formatPercent(row.counted, row.eligible) : '-',
+    fraction: `${row.counted}/${row.eligible}`,
+  }));
+  const percentWidth = Math.max(0, ...cells.map((cell) => cell.percent.length));
+  const fractionWidth = Math.max(0, ...cells.map((cell) => cell.fraction.length));
+  const lines = cells.map((cell) => (
+    `${padLeftFigure(cell.percent, percentWidth)}  ${padLeftFigure(cell.fraction, fractionWidth)}  ${cell.name}`
+  ));
   return `<b>${escapeHtml(rangeLabel)}</b>\n<pre>${lines.join('\n')}</pre>\nAverage: ${escapeHtml(average)}`;
 }
 
@@ -401,6 +420,191 @@ async function adminScore(db, message, args, { settings, now, adminIds }) {
   await send(db, {
     chatId, text, dedupeKey: `cmd:${chatId}:${message.message_id}:score:${page}`, now,
   });
+}
+
+/** Parse Telegram message links. Returns unique { chatInternal, topicId, messageId }. */
+export function parseTaskLinks(text) {
+  const found = [];
+  const seen = new Set();
+  const pattern = /https?:\/\/t\.me\/(?:c\/(\d+)|([A-Za-z][A-Za-z0-9_]{3,}))\/(\d+)(?:\/(\d+))?/g;
+  for (const match of String(text ?? '').matchAll(pattern)) {
+    const hasTopic = match[4] !== undefined;
+    const entry = {
+      chatInternal: match[1] ?? null,
+      topicId: hasTopic ? Number(match[3]) : 0,
+      messageId: Number(hasTopic ? match[4] : match[3]),
+      raw: match[0],
+    };
+    const key = `${entry.chatInternal ?? match[2]}:${entry.messageId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    found.push(entry);
+  }
+  return found;
+}
+
+function forwardInfo(forwarded) {
+  const origin = forwarded?.forward_origin;
+  if (origin?.type === 'user') {
+    return { senderId: origin.sender_user?.id ?? null, date: origin.date ?? null };
+  }
+  if (origin) return { senderId: null, date: origin.date ?? null };
+  if (forwarded?.forward_from) {
+    return { senderId: forwarded.forward_from.id ?? null, date: forwarded.forward_date ?? null };
+  }
+  return { senderId: null, date: forwarded?.forward_date ?? null };
+}
+
+/**
+ * "/addtasks" plus message links. For each link the bot forwards the message to
+ * the admin's private chat, reads it (the forward keeps the original sender, time
+ * and links), deletes the copy, and records the task the same way a live task is
+ * recorded. Tasks that already exist are skipped and listed.
+ */
+async function adminAddTasks(db, message, ctx) {
+  const chatId = message.chat.id;
+  const key = (suffix) => `cmd:${chatId}:${message.message_id}:addtasks${suffix}`;
+  const reply = (text) => send(db, { chatId, text, dedupeKey: key(''), now: ctx.now });
+
+  if (!ctx.supergroupChatId) {
+    await reply('The group is not set yet. Use /setchat first.');
+    return;
+  }
+  const parsedLinks = parseTaskLinks(message.text);
+  if (parsedLinks.length === 0) {
+    await reply('Send /addtasks followed by message links, one per line. Open the task in the group, tap Copy link, and paste it.');
+    return;
+  }
+  const links = parsedLinks.slice(0, MANUAL_LINKS_MAX);
+  const lines = [];
+  if (parsedLinks.length > MANUAL_LINKS_MAX) {
+    lines.push(`Only the first ${MANUAL_LINKS_MAX} links are read. Send the rest in another message.`);
+  }
+
+  const groupInternal = String(ctx.supergroupChatId).replace(/^-100/, '');
+  const todo = [];
+  for (const link of links) {
+    if (link.chatInternal !== null && link.chatInternal !== groupInternal) {
+      lines.push(`Skipped ${link.messageId}: the link is from a different group.`);
+      continue;
+    }
+    todo.push(link);
+  }
+
+  const placeholders = todo.map(() => '?').join(',');
+  const existing = todo.length === 0 ? [] : await db.all(
+    `SELECT message_id FROM tasks WHERE chat_id = ? AND message_id IN (${placeholders})`,
+    [ctx.supergroupChatId, ...todo.map((link) => link.messageId)],
+  );
+  const have = new Set(existing.map((row) => Number(row.message_id)));
+
+  const already = [];
+  const recorded = [];
+  const failed = [];
+  const waiting = [];
+  const setterCache = new Map();
+  let processed = 0;
+
+  for (const link of todo) {
+    if (have.has(link.messageId)) {
+      already.push(link.messageId);
+      continue;
+    }
+    if (processed >= MANUAL_TASKS_PER_RUN) {
+      waiting.push(link.messageId);
+      continue;
+    }
+    processed += 1;
+
+    if (!link.topicId) {
+      failed.push(`${link.messageId}: the link has no topic number. Copy it from inside the Army topic.`);
+      continue;
+    }
+    const mapping = await db.get(
+      'SELECT army_id FROM army_topics WHERE chat_id = ? AND topic_id = ?',
+      [ctx.supergroupChatId, link.topicId],
+    );
+    if (!mapping) {
+      failed.push(`${link.messageId}: topic ${link.topicId} is not a tracked Army topic.`);
+      continue;
+    }
+    if (!ctx.telegram?.call) {
+      failed.push(`${link.messageId}: Telegram is not available right now.`);
+      continue;
+    }
+
+    let forwarded;
+    try {
+      const response = await ctx.telegram.call('forwardMessage', {
+        chat_id: chatId,
+        from_chat_id: ctx.supergroupChatId,
+        message_id: link.messageId,
+      });
+      forwarded = response.ok ? response.result : null;
+    } catch {
+      forwarded = null;
+    }
+    if (!forwarded) {
+      failed.push(`${link.messageId}: could not read the message (deleted, or it cannot be forwarded).`);
+      continue;
+    }
+    try {
+      await ctx.telegram.call('deleteMessage', { chat_id: chatId, message_id: forwarded.message_id });
+    } catch {
+      // The copy is only in the admin's own chat. Leave it if it cannot be deleted.
+    }
+
+    const info = forwardInfo(forwarded);
+    if (!info.senderId || !info.date) {
+      failed.push(`${link.messageId}: the sender is hidden or anonymous, so it cannot be recorded this way. Reply to it in the group with /task instead.`);
+      continue;
+    }
+    if (!setterCache.has(info.senderId)) {
+      const row = await db.get('SELECT 1 AS ok FROM setters WHERE user_id = ?', [info.senderId]);
+      setterCache.set(info.senderId, Boolean(row));
+    }
+    if (!setterCache.get(info.senderId)) {
+      failed.push(`${link.messageId}: the sender is not a setter.`);
+      continue;
+    }
+    const taskLinks = extractLinks(forwarded);
+    if (taskLinks.length === 0) {
+      failed.push(`${link.messageId}: the message has no link, so it is not a task.`);
+      continue;
+    }
+
+    const result = await storeTask(db, {
+      chatId: ctx.supergroupChatId,
+      messageId: link.messageId,
+      topicId: link.topicId,
+      armyId: mapping.army_id,
+      setterId: info.senderId,
+      postedAt: info.date,
+      links: taskLinks,
+      editedAt: null,
+      now: ctx.now,
+    });
+    await appendAudit(db, {
+      actorUserId: message.from.id,
+      action: 'add_task',
+      targetType: 'task',
+      targetId: `${ctx.supergroupChatId}:${link.messageId}`,
+      reason: 'manual /addtasks',
+      details: { army_id: mapping.army_id, type: result.type },
+      at: ctx.now,
+    });
+    const army = await db.get('SELECT name FROM armies WHERE id = ?', [mapping.army_id]);
+    recorded.push(`${link.messageId}: ${army?.name ?? 'unknown'} Army, ${taskTypeLabel(result.type)} task, ${utcLabel(info.date)} UTC`);
+  }
+
+  lines.push(`<b>Add tasks</b>: ${recorded.length} recorded, ${already.length} already recorded, ${failed.length} failed${waiting.length ? `, ${waiting.length} waiting` : ''}.`);
+  if (recorded.length) lines.push('<b>Recorded</b>', ...recorded.map((line) => escapeHtml(line)));
+  if (already.length) lines.push(`<b>Already recorded (not added)</b>: ${already.join(', ')}`);
+  if (failed.length) lines.push('<b>Failed</b>', ...failed.map((line) => escapeHtml(line)));
+  if (waiting.length) {
+    lines.push(`<b>Not read yet</b>: ${waiting.join(', ')}. Send the same message again; tasks already recorded are skipped.`);
+  }
+  await reply(lines.join('\n'));
 }
 
 async function adminMissed(db, message, args, { settings, now }) {
@@ -442,7 +646,7 @@ function auditText(member, rows, range, page) {
   const totalPages = Math.max(1, Math.ceil(rows.length / PAGE));
   const lines = [`<b>${escapeHtml(displayName(member))} — ${escapeHtml(range.label)}</b>`];
   for (const row of rows.slice((page - 1) * PAGE, page * PAGE)) {
-    const mark = row.is_counted ? '✅' : '❌';
+    const mark = row.is_counted ? 'Counted' : 'Not counted';
     lines.push(
       `${mark} ${escapeHtml(row.posted_day)} ${escapeHtml(utcTimeLabel(row.posted_at))} ${escapeHtml(row.type)} — ${taskAnchor(row.chat_id, row.message_id, row.topic_id)} — ${escapeHtml(row.flag_reason)}`,
     );
@@ -903,7 +1107,7 @@ Webhook: ${escapeHtml(webhook)}
 Database: ${mb.toFixed(1)} MB of 500 MB (${percent.toFixed(1)}%)
 Check: ${escapeHtml(verdict)}</pre>`,
   ];
-  if (warning) lines.push('⚠️ Database is at or above 70% of the free 500 MB limit.');
+  if (warning) lines.push('Warning: the database is at or above 70% of the free 500 MB limit.');
   await send(db, {
     chatId: message.chat.id,
     text: lines.join('\n'),
@@ -1121,7 +1325,7 @@ async function adminTopics(db, message, { now }) {
   const rows = await listArmyTopics(db);
   const lines = ['<b>Topic mapping</b>'];
   if (rows.length === 0) lines.push('None. Use /maptopic <topic-id> <Army>.');
-  for (const row of rows) lines.push(`${row.chat_id} topic ${row.topic_id} → ${escapeHtml(row.army_name)}`);
+  for (const row of rows) lines.push(`${row.chat_id} topic ${row.topic_id} -> ${escapeHtml(row.army_name)}`);
   await send(db, { chatId: message.chat.id, text: lines.join('\n'), dedupeKey: `cmd:${message.chat.id}:${message.message_id}:topics`, now });
 }
 
@@ -1215,7 +1419,8 @@ function adminHelp() {
 /unrecognised   /unclassified
 /report [range]   /settings   /status   /backup   /retryfailed
 /setchat &lt;supergroup-id&gt;
-/topics   /maptopic &lt;topic&gt; &lt;Army&gt;   /setters</pre>`;
+/topics   /maptopic &lt;topic&gt; &lt;Army&gt;   /setters
+/addtasks + message links, one per line (add missed tasks)</pre>`;
 }
 
 async function handleAdminCommand(db, message, parsed, ctx) {
@@ -1267,6 +1472,9 @@ async function handleAdminCommand(db, message, parsed, ctx) {
       return true;
     case 'missed':
       await adminMissed(db, message, args, ctx);
+      return true;
+    case 'addtasks':
+      await adminAddTasks(db, message, ctx);
       return true;
     case 'audit':
       await adminAudit(db, message, args, ctx);
@@ -1343,6 +1551,7 @@ export async function handlePrivateCommand(db, message, ctx) {
     'relink', 'editmember', 'erase', 'missed', 'audit', 'tasks', 'void', 'undo',
     'complete', 'uncomplete', 'duplicates', 'override', 'unrecognised', 'unclassified',
     'report', 'settings', 'status', 'backup', 'retryfailed', 'setchat', 'topics', 'maptopic', 'setters',
+    'addtasks',
   ]);
 
   if (!admin && memberCommands.has(parsed.command)) {
@@ -1507,18 +1716,6 @@ export async function handleGroupTaskCommand(db, message, ctx) {
     at: ctx.now,
   });
   const army = await db.get('SELECT name FROM armies WHERE id = ?', [mapping.army_id]);
-  await recordSetterReceipt(db, {
-    task: {
-      chatId: message.chat.id,
-      messageId: target.message_id,
-      type: result.type,
-      postedAt: target.date,
-    },
-    armyName: army?.name ?? 'unknown',
-    links,
-    setterId: targetFrom.id,
-    now: ctx.now,
-  });
   await reply(`Recorded task #${target.message_id} for ${escapeHtml(army?.name ?? 'unknown')} Army.`);
   return true;
 }
@@ -1557,8 +1754,16 @@ async function editSettingsMessage(db, callback, key, value, ctx) {
 //   k:r:<army>:<code>:<page> scores: the table (code m = this month,
 //                            p = last month, w = last 7 days)
 //   k:g                      member management
-//   k:l:<page>               list members
+//   k:l                      list members: choose an Army
+//   k:n:<army>:<page>        list that Army's members
+//   k:q                      task management
+//   k:u                      how to add a task manually
 //   k:a / k:d / k:e          how to add / remove / edit a member
+
+// Free plan: 50 D1 queries and 50 subrequests per invocation. Each new task costs
+// about 10 queries and 2 Telegram calls, so only a few are read per message.
+const MANUAL_TASKS_PER_RUN = 4;
+const MANUAL_LINKS_MAX = 30;
 
 const MENU_SCORE_PAGE = 40;
 const MENU_MEMBER_PAGE = 10;
@@ -1567,8 +1772,8 @@ const MENU_MAIN = { text: 'Main menu', callback_data: 'k:h' };
 
 function menuNav(backData) {
   const row = [];
-  if (backData) row.push({ text: '⬅ Back', callback_data: backData });
-  row.push({ text: '🏠 Main menu', callback_data: 'k:h' });
+  if (backData) row.push({ text: 'Back', callback_data: backData });
+  row.push({ text: 'Main menu', callback_data: 'k:h' });
   return row;
 }
 
@@ -1576,8 +1781,9 @@ function menuHome() {
   return {
     text: '<b>Admin menu</b>\nChoose what you want to do.',
     keyboard: [
-      [{ text: '📊 Member scores', callback_data: 'k:s' }],
-      [{ text: '👥 Member management', callback_data: 'k:g' }],
+      [{ text: 'Member scores', callback_data: 'k:s' }],
+      [{ text: 'Member management', callback_data: 'k:g' }],
+      [{ text: 'Task management', callback_data: 'k:q' }],
     ],
   };
 }
@@ -1634,8 +1840,8 @@ async function menuScoreScreen(db, armyId, code, page, { settings, now }) {
   const keyboardRows = [];
   if (totalPages > 1) {
     const nav = [];
-    if (current > 1) nav.push({ text: '◀ Prev', callback_data: `k:r:${army.id}:${code}:${current - 1}` });
-    if (current < totalPages) nav.push({ text: 'Next ▶', callback_data: `k:r:${army.id}:${code}:${current + 1}` });
+    if (current > 1) nav.push({ text: 'Prev', callback_data: `k:r:${army.id}:${code}:${current - 1}` });
+    if (current < totalPages) nav.push({ text: 'Next', callback_data: `k:r:${army.id}:${code}:${current + 1}` });
     keyboardRows.push(nav);
   }
   keyboardRows.push(menuNav(`k:t:${army.id}`));
@@ -1646,39 +1852,71 @@ function menuManagementScreen() {
   return {
     text: '<b>Member management</b>',
     keyboard: [
-      [{ text: '📋 List members', callback_data: 'k:l:1' }],
-      [{ text: '➕ Add member', callback_data: 'k:a' }],
-      [{ text: '➖ Remove member', callback_data: 'k:d' }],
-      [{ text: '✏️ Edit member', callback_data: 'k:e' }],
+      [{ text: 'List members', callback_data: 'k:l' }],
+      [{ text: 'Add member', callback_data: 'k:a' }],
+      [{ text: 'Remove member', callback_data: 'k:d' }],
+      [{ text: 'Edit member', callback_data: 'k:e' }],
       [MENU_MAIN],
     ],
   };
 }
 
-async function menuMemberListScreen(db, page) {
-  const members = await listMembers(db);
+async function menuListArmyScreen(db) {
+  const armies = await listArmies(db);
+  const rows = armies.map((army) => [{ text: army.name, callback_data: `k:n:${army.id}:1` }]);
+  rows.push(menuNav('k:g'));
+  return { text: '<b>List members</b>\nChoose an Army.', keyboard: rows };
+}
+
+async function menuMemberListScreen(db, armyId, page) {
+  const army = await db.get('SELECT * FROM armies WHERE id = ?', [armyId]);
+  if (!army) return null;
+  const members = (await listMembers(db)).filter((member) => member.army_id === army.id);
   const totalPages = Math.max(1, Math.ceil(members.length / MENU_MEMBER_PAGE));
   const current = Math.min(Math.max(1, page), totalPages);
   const slice = members.slice((current - 1) * MENU_MEMBER_PAGE, current * MENU_MEMBER_PAGE);
-  const lines = [`<b>Members</b> (${members.length})`];
+  const lines = [`<b>${escapeHtml(army.name)} Army members</b> (${members.length})`];
   const rows = [];
   if (slice.length === 0) lines.push('None yet.');
   for (const member of slice) {
     const linked = member.user_id === null ? 'unlinked' : `id ${member.user_id}`;
     lines.push(
-      `${escapeHtml(displayName(member))} — ${escapeHtml(linked)} — ${escapeHtml(member.army_name ?? 'no Army')} — ${escapeHtml(member.active_from_day ?? '')}${member.active_to_day ? `..${escapeHtml(member.active_to_day)}` : ''}`,
+      `${escapeHtml(displayName(member))} — ${escapeHtml(linked)} — ${escapeHtml(member.active_from_day ?? '')}${member.active_to_day ? `..${escapeHtml(member.active_to_day)}` : ''}`,
     );
     rows.push([{ text: displayName(member).slice(0, 40), callback_data: `m:${member.id}` }]);
   }
   lines.push(`Page ${current}/${totalPages}. Tap a name for its card (audit, remove, restore).`);
+  lines.push('Unlinked: the Telegram id is not known yet. It links by itself when the person posts in the group or presses Start on the bot.');
   if (totalPages > 1) {
     const nav = [];
-    if (current > 1) nav.push({ text: '◀ Prev', callback_data: `k:l:${current - 1}` });
-    if (current < totalPages) nav.push({ text: 'Next ▶', callback_data: `k:l:${current + 1}` });
+    if (current > 1) nav.push({ text: 'Prev', callback_data: `k:n:${army.id}:${current - 1}` });
+    if (current < totalPages) nav.push({ text: 'Next', callback_data: `k:n:${army.id}:${current + 1}` });
     rows.push(nav);
   }
-  rows.push(menuNav('k:g'));
+  rows.push(menuNav('k:l'));
   return { text: lines.join('\n'), keyboard: rows };
+}
+
+function menuTaskScreen() {
+  return {
+    text: '<b>Task management</b>',
+    keyboard: [
+      [{ text: 'Add task manually', callback_data: 'k:u' }],
+      [MENU_MAIN],
+    ],
+  };
+}
+
+function menuAddTaskScreen() {
+  return {
+    text: `<b>Add task manually</b>
+Use this for a task the bot missed. In the group, open the task message, tap Copy link, and send all the links to me in one message, one per line:
+<pre>/addtasks
+https://t.me/c/1234567890/12/345
+https://t.me/c/1234567890/12/346</pre>
+For each link I read the message, work out its Army, setter, time and type, and record it. Tasks already recorded are skipped and listed. I read up to ${MANUAL_TASKS_PER_RUN} new tasks per message: if you sent more, send the same message again for the rest.`,
+    keyboard: [menuNav('k:q')],
+  };
 }
 
 async function menuHowToScreen(db, kind) {
@@ -1699,7 +1937,7 @@ For a long list, ask for the bulk loader instead.`;
 Open <b>List members</b>, tap the person, then <b>Remove today</b> (or <b>Restore</b> to undo). Or send:
 <pre>/remove @username 2026-12-17</pre>
 The day is optional; the default is today. Their past scores stay.`;
-    extra = [[{ text: '📋 List members', callback_data: 'k:l:1' }]];
+    extra = [[{ text: 'List members', callback_data: 'k:l' }]];
   } else {
     text = `<b>Edit member</b>
 Send one of these:
@@ -1719,7 +1957,10 @@ async function menuScreen(db, parts, ctx) {
     case 't': return menuTimeframeScreen(db, Number(a));
     case 'r': return menuScoreScreen(db, Number(a), b, Number(c) || 1, ctx);
     case 'g': return menuManagementScreen();
-    case 'l': return menuMemberListScreen(db, Number(a) || 1);
+    case 'l': return menuListArmyScreen(db);
+    case 'n': return menuMemberListScreen(db, Number(a), Number(b) || 1);
+    case 'q': return menuTaskScreen();
+    case 'u': return menuAddTaskScreen();
     case 'a':
     case 'd':
     case 'e': return menuHowToScreen(db, screen);

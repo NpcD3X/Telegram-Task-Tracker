@@ -394,13 +394,14 @@ Every void, add, override, removal and erase is written to an append-only audit 
 (who, what, when, reason). Scores update immediately because they are always
 calculated from stored data, never kept as counters.
 
-**Setters:** a private message is sent when a task is recorded
-(`Recorded: Persian Army, X task, 09:14 UTC, <link>`). A bot cannot start a chat, so
-each setter must press Start once; this is documented.
+**Setters and admins:** one private message a day at 18:00 UTC lists every task
+recorded in the last 24 hours (Army, type, posted time UTC, link). Nothing is sent
+when no task was recorded. There is no per-task message. A bot cannot start a chat,
+so each setter must press Start once; this is documented.
 
 **Cron:** one cron trigger (every minute; the free plan allows 5 cron triggers per
 account, verified in the Cloudflare docs). The dispatcher runs: outbox drain every
-minute, daily 00:05 UTC digest of yesterday's task count per Army to the admins,
+minute, daily 00:05 UTC digest of yesterday's task count per Army to the admins, daily 18:00 UTC summary of tasks recorded in the last 24 hours to setters and admins,
 daily health check, weekly backup.
 
 Large lists are paginated (4096 character message limit, 64 byte `callback_data`
@@ -488,6 +489,6 @@ the parallel run.
   handled conservatively by the outbox.
 - Whole-database backup reads and JSON serialisation can exceed the free CPU budget
   on a large database. That cost is **not verified**.
-- The daily cron jobs run on exact UTC minutes (00:05, 00:10, 00:30, 03:00). If
+- The daily cron jobs run on exact UTC minutes (00:05, 00:10, 00:30, 03:00, 18:00). If
   Cloudflare skips that minute, the job waits for the next day; this is a known
   limitation.

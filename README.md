@@ -179,8 +179,9 @@ the tests. The runtime has zero npm dependencies.
    post messages. Without that permission the duplicate notice is kept in the outbox
    and Telegram returns 403; the task data itself still works.
 5. Each setter must open a private chat with the bot and press Start once. A bot
-   cannot start a private chat by itself, so a receipt cannot be delivered until
-   the setter has pressed Start. This is a Telegram rule, not a bot bug.
+   cannot start a private chat by itself, so the daily task summary cannot be
+   delivered until the setter has pressed Start. This is a Telegram rule, not a bot
+   bug.
 
 ### 2. Create the D1 database
 
@@ -277,8 +278,9 @@ In a private chat with the bot, as an admin:
 
 - **Armies:** the five names are seeded. Use `/maptopic <topic-id> <Army>` to map a
   topic. `/topics` lists the mapping.
-- **Setters:** `/setters`, `/setters add <id>`, `/setters remove <id>`. Setter
-  receipts are private messages, so each setter must press Start once.
+- **Setters:** `/setters`, `/setters add <id>`, `/setters remove <id>`. Setters
+  get the daily task summary as a private message, so each setter must press Start
+  once.
 - **Admins:** `ADMIN_IDS` is a Worker secret; there is no bot command that changes
   it.
 - **Members:** `/members`, `/unlinked`, `/member @user`, `/remove @user [day]`,
@@ -315,9 +317,17 @@ typing commands:
 
 - **Member scores**: choose an Army, then this month, last month or the last 7
   days, then read the table (40 members per page).
-- **Member management**: list members (10 per page), add, remove or edit. Adding,
-  removing and editing show the exact command to send, and tapping a member opens
-  their card.
+- **Member management**: list members (choose an Army first, then 10 per page),
+  add, remove or edit. Adding, removing and editing show the exact command to send,
+  and tapping a member opens their card. "Unlinked" means the Telegram id is not
+  known yet; it links by itself when the person posts in the group or presses Start.
+- **Task management**: add a task manually. Send `/addtasks` with message links, one
+  per line (in the group tap Copy link on each task). For each link the bot forwards
+  the message to your private chat, reads the sender, time and links, deletes the
+  copy, and records the task. Tasks that already exist are skipped and listed.
+  Failures say why (not a setter, hidden sender, no link, wrong topic, other group).
+  Up to 4 new tasks are read per message because of the free plan's 50 queries per
+  request; send the same message again for the rest.
 
 Every screen has a Back button. The menu only reads; it changes nothing by itself.
 Non-admins still get the normal `/start` score.
@@ -437,8 +447,8 @@ tracking is different: it keeps history and only closes the membership row.
 - **Task posts are not recorded** — check privacy mode is off and the bot was
   re-added; the topic is mapped; the sender id is in setters; the message has a link;
   `/status` shows the webhook and last update.
-- **A setter gets no receipt** — the setter has not pressed Start in a private chat
-  with the bot. A bot cannot start that chat.
+- **A setter gets no daily summary** — the setter has not pressed Start in a private
+  chat with the bot. A bot cannot start that chat.
 - **Duplicate notices do not appear** — `duplicate_notice_enabled` is off, the bot
   cannot post in the topic, the task is already completed, or the reply is from a
   non-member/unlinked person. `/status` shows unsent outbox rows.
@@ -475,7 +485,7 @@ tracking is different: it keeps history and only closes the membership row.
 - A whole-database backup reads every table and builds JSON in one run. Its read
   and CPU cost on a large database is **not verified**; it may exceed the free
   plan's 10 ms CPU target. Erase cannot remove a backup already sent.
-- The daily cron jobs run on exact UTC minutes (00:05, 00:10, 00:30, 03:00). If
+- The daily cron jobs run on exact UTC minutes (00:05, 00:10, 00:30, 03:00, 18:00). If
   Cloudflare skips that minute, the job waits for the next day. `/status` shows
   when the digest, health check and backup last ran.
 - `/addmember` accepts at most 8 lines per command because of the free D1 query

@@ -1,5 +1,5 @@
 // Telegram webhook handling: task detection, direct-reply detection, edits,
-// anonymous senders, setter receipts, member linking, duplicate notices, and the
+// anonymous senders, member linking, duplicate notices, and the
 // failed-updates safety net.
 //
 // Every authenticated update is answered 200. An internal error stores the raw
@@ -17,7 +17,6 @@ import { enqueueAdminMessages, enqueueOutbox } from './outbox.js';
 import { readSettings } from './settings.js';
 import { appendAudit, displayName } from './scoring.js';
 import { escapeHtml } from './telegram.js';
-import { recordSetterReceipt } from './receipts.js';
 import { handlePrivateCommand, handleCallback, handleGroupTaskCommand } from './commands.js';
 import { storeReply, storeTask } from './store.js';
 
@@ -43,7 +42,7 @@ function isAnonymous(message) {
 
 async function warnAnonymous(db, { message, topicId, adminIds, now }) {
   if (adminIds.length === 0) return;
-  const text = `⚠️ A possible task in topic ${topicId} was ignored because the sender is anonymous. No task was recorded.`;
+  const text = `Warning: A possible task in topic ${topicId} was ignored because the sender is anonymous. No task was recorded.`;
   await enqueueAdminMessages(db, adminIds, text, {
     dedupePrefix: `anon-warning:${message.chat.id}:${message.message_id}`,
     now,
@@ -83,22 +82,6 @@ async function handleTaskMessage(db, {
     postedAt: message.date,
     links,
     editedAt,
-    now,
-  });
-
-  // Enqueue on every handling, not only on insert: a retry after a partial write
-  // still needs the receipt, and the outbox dedupe key prevents duplicates.
-  const army = await db.get('SELECT name FROM armies WHERE id = ?', [armyId]);
-  await recordSetterReceipt(db, {
-    task: {
-      chatId: message.chat.id,
-      messageId: message.message_id,
-      type: result.type,
-      postedAt: message.date,
-    },
-    armyName: army?.name ?? 'unknown',
-    links,
-    setterId: from.id,
     now,
   });
 
@@ -323,7 +306,7 @@ async function saveFailedUpdate(db, raw, errorName, now) {
 
 async function notifyFailedUpdate(db, adminIds, failedId, errorName, now) {
   if (adminIds.length === 0) return;
-  const text = `⚠️ An update failed and was saved for retry (failed update ${failedId}). Error type: ${escapeHtml(errorName)}.`;
+  const text = `Warning: An update failed and was saved for retry (failed update ${failedId}). Error type: ${escapeHtml(errorName)}.`;
   await enqueueAdminMessages(db, adminIds, text, {
     dedupePrefix: `failed-update:${failedId}`,
     now,

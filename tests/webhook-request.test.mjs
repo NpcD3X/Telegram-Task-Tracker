@@ -127,7 +127,7 @@ test('an internal error stores the raw update, DMs admins and retry recovers it'
   }
 });
 
-test('retry is idempotent and does not duplicate the task or receipt', async () => {
+test('retry is idempotent and does not duplicate the task', async () => {
   const world = await makeWorld({ members: [] });
   try {
     await prepareSupergroup(world);
@@ -143,8 +143,6 @@ test('retry is idempotent and does not duplicate the task or receipt', async () 
       now: telegramDate('2026-06-01', '12:05:00'), limit: 0,
     });
     assert.equal((await world.adapter.get('SELECT COUNT(*) AS count FROM tasks')).count, 1);
-    const receipts = await world.adapter.all("SELECT * FROM outbox WHERE dedupe_key LIKE 'setter-receipt:%'");
-    assert.equal(receipts.length, 1);
   } finally {
     world.close();
   }

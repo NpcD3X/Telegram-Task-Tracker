@@ -10,12 +10,12 @@ import {
 } from './scoring.js';
 
 export const DUPLICATE_NOTICE_TEXT =
-  '⚠️ Duplicate link: this link was already used earlier, so this reply does not count. Reply to the task again with a new link.';
-export const COUNTED_NOTICE_TEXT = '✅ Updated: this reply now counts';
+  'Duplicate link: this link was already used earlier, so this reply does not count. Reply to the task again with a new link.';
+export const COUNTED_NOTICE_TEXT = 'Updated: this reply now counts';
 export const WRONG_TYPE_NOTICE_TEXT =
-  '⚠️ Wrong link type: this task needs a different kind of link, so this reply does not count.';
+  'Wrong link type: this task needs a different kind of link, so this reply does not count.';
 export const COMBINED_NOTICE_TEXT =
-  '⚠️ Duplicate links: these links were already used earlier, so these replies do not count. Reply to the task again with a new link.';
+  'Duplicate links: these links were already used earlier, so these replies do not count. Reply to the task again with a new link.';
 
 const STATUS_TEXT = {
   duplicate: DUPLICATE_NOTICE_TEXT,

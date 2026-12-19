@@ -83,15 +83,15 @@ async function scoreWorld() {
   });
 }
 
-test('an admin /start and /menu show the two-button main menu', async () => {
+test('an admin /start and /menu show the main menu', async () => {
   const world = await makeWorld({ members: [] });
   try {
     await prepareSupergroup(world);
     for (const text of ['/start', '/menu']) {
       const params = await command(world, text);
       assert.match(params.text, /Admin menu/);
-      assert.deepEqual(labels(params), ['📊 Member scores', '👥 Member management']);
-      assert.deepEqual(dataOf(params), ['k:s', 'k:g']);
+      assert.deepEqual(labels(params), ['Member scores', 'Member management', 'Task management']);
+      assert.deepEqual(dataOf(params), ['k:s', 'k:g', 'k:q']);
     }
   } finally {
     world.close();
@@ -225,16 +225,25 @@ test('member management: list, add, remove and edit screens all lead back', asyn
   try {
     await prepareSupergroup(world);
     const manage = await press(world, 'k:g');
-    assert.deepEqual(labels(manage.edit), ['📋 List members', '➕ Add member', '➖ Remove member', '✏️ Edit member', 'Main menu']);
+    assert.deepEqual(labels(manage.edit), ['List members', 'Add member', 'Remove member', 'Edit member', 'Main menu']);
 
-    const list = await press(world, 'k:l:1');
-    assert.match(list.edit.text, /Members<\/b> \(12\)/);
+    const pick = await press(world, 'k:l');
+    assert.match(pick.edit.text, /Choose an Army/);
+    assert.ok(dataOf(pick.edit).includes('k:n:1:1'), 'one button per Army');
+    assert.ok(dataOf(pick.edit).includes('k:g'), 'Back goes to member management');
+
+    const list = await press(world, 'k:n:1:1');
+    assert.match(list.edit.text, /Global Army members<\/b> \(12\)/);
     assert.match(list.edit.text, /Page 1\/2/);
+    assert.match(list.edit.text, /Unlinked: the Telegram id is not known yet/);
     assert.equal(dataOf(list.edit).filter((data) => data.startsWith('m:')).length, 10);
-    assert.ok(dataOf(list.edit).includes('k:l:2'));
-    assert.ok(dataOf(list.edit).includes('k:g'), 'Back goes to member management');
-    const second = await press(world, 'k:l:2');
+    assert.ok(dataOf(list.edit).includes('k:n:1:2'));
+    assert.ok(dataOf(list.edit).includes('k:l'), 'Back goes to the Army choice');
+    const second = await press(world, 'k:n:1:2');
     assert.equal(dataOf(second.edit).filter((data) => data.startsWith('m:')).length, 2);
+    const other = await press(world, 'k:n:3:1');
+    assert.match(other.edit.text, /Persian Army members<\/b> \(0\)/);
+    assert.match(other.edit.text, /None yet/);
 
     const add = await press(world, 'k:a');
     assert.match(add.edit.text, /\/addmember Persian 2026-12-01/);
@@ -242,7 +251,7 @@ test('member management: list, add, remove and edit screens all lead back', asyn
     const remove = await press(world, 'k:d');
     assert.match(remove.edit.text, /Remove today/);
     assert.match(remove.edit.text, /\/remove @username/);
-    assert.ok(dataOf(remove.edit).includes('k:l:1'));
+    assert.ok(dataOf(remove.edit).includes('k:l'));
     const edit = await press(world, 'k:e');
     assert.match(edit.edit.text, /\/editmember @username army Turkish/);
     for (const frame of [add, remove, edit]) assert.ok(dataOf(frame.edit).includes('k:g'));
@@ -256,7 +265,7 @@ test('the member card buttons from the menu list still work and the menu changes
   try {
     await prepareSupergroup(world);
     const before = await world.adapter.get('SELECT (SELECT COUNT(*) FROM members) AS m, (SELECT COUNT(*) FROM memberships) AS s, (SELECT COUNT(*) FROM audit_log) AS a');
-    for (const data of ['k:h', 'k:s', 'k:t:1', 'k:r:1:m:1', 'k:g', 'k:l:1', 'k:a', 'k:d', 'k:e']) {
+    for (const data of ['k:h', 'k:s', 'k:t:1', 'k:r:1:m:1', 'k:g', 'k:l', 'k:n:1:1', 'k:q', 'k:u', 'k:a', 'k:d', 'k:e']) {
       await press(world, data);
     }
     const after = await world.adapter.get('SELECT (SELECT COUNT(*) FROM members) AS m, (SELECT COUNT(*) FROM memberships) AS s, (SELECT COUNT(*) FROM audit_log) AS a');
