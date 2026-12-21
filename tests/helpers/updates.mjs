@@ -37,6 +37,7 @@ export function messageUpdate({
   isBot = false,
   forwardFrom = null,
   leftMemberId = null,
+  document = null,
 } = {}) {
   const message = {
     message_id: messageId,
@@ -76,6 +77,14 @@ export function messageUpdate({
   if (leftMemberId !== null) message.left_chat_member = { id: leftMemberId, is_bot: false, first_name: 'Synthetic' };
   if (forwardFrom) message.forward_origin = { type: 'user', sender_user: { id: forwardFrom } };
   if (editDate !== null) message.edit_date = editDate;
+  if (document) {
+    message.document = {
+      file_id: document.file_id ?? 'synthetic-file',
+      file_name: document.file_name ?? 'synthetic.csv',
+      file_size: document.file_size ?? 100,
+      mime_type: document.mime_type ?? 'text/csv',
+    };
+  }
   return {
     update_id: updateId,
     ...(editDate !== null ? { edited_message: message } : { message }),

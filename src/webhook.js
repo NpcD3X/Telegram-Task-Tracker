@@ -17,7 +17,9 @@ import { enqueueAdminMessages, enqueueOutbox } from './outbox.js';
 import { readSettings } from './settings.js';
 import { appendAudit, displayName } from './scoring.js';
 import { escapeHtml } from './telegram.js';
-import { handlePrivateCommand, handleCallback, handleGroupTaskCommand } from './commands.js';
+import {
+  handlePrivateCommand, handleCallback, handleGroupTaskCommand, handleImportInput,
+} from './commands.js';
 import { buildPolicy, logActivity } from './admin.js';
 import { storeReply, storeTask } from './store.js';
 
@@ -245,6 +247,10 @@ export async function processUpdate(db, update, {
   }
 
   if (message.chat?.type === 'private') {
+    const importHandled = await handleImportInput(db, message, {
+      settings, supergroupChatId, adminIds, policy, now, telegram, retryFailed, sleep,
+    });
+    if (importHandled) return { handled: true, kind: 'import' };
     const handled = await handlePrivateCommand(db, message, {
       settings, supergroupChatId, adminIds, policy, now, telegram, retryFailed, sleep,
     });

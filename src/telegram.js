@@ -71,6 +71,9 @@ export function makeTelegram(token, fetchImpl = globalThis.fetch) {
       async sendDocument() {
         return { ok: false, errorCode: 0, retryAfter: null, missingToken: true };
       },
+      async download() {
+        return { ok: false, errorCode: 0, missingToken: true };
+      },
     };
   }
   return {
@@ -98,6 +101,16 @@ export function makeTelegram(token, fetchImpl = globalThis.fetch) {
         // The description is deliberately dropped; only a whitelisted reason is kept.
         reason: failureReason(body.description),
       };
+    },
+
+    async download(fileId) {
+      const info = await this.call('getFile', { file_id: fileId });
+      if (!info.ok) return { ok: false, errorCode: info.errorCode ?? 0 };
+      const path = info.result?.file_path;
+      if (!path) return { ok: false, errorCode: 0 };
+      const response = await fetchImpl(`https://api.telegram.org/file/bot${token}/${path}`);
+      if (!response.ok) return { ok: false, errorCode: response.status || 0 };
+      return { ok: true, bytes: new Uint8Array(await response.arrayBuffer()) };
     },
 
     async sendDocument(chatId, filename, content, {
@@ -137,7 +150,7 @@ export function fakeFailure(reason = 'other', errorCode = 400, retryAfter = null
   return { ok: false, errorCode, retryAfter, reason };
 }
 
-export function fakeTelegram({ fail = null, results = [] } = {}) {
+export function fakeTelegram({ fail = null, results = [], files = {} } = {}) {
   const calls = [];
   let index = 0;
   return {
@@ -149,6 +162,13 @@ export function fakeTelegram({ fail = null, results = [] } = {}) {
       const result = results[index] ?? { message_id: 9000 + index + 1, chat: { id: params.chat_id } };
       index += 1;
       return { ok: true, result };
+    },
+    async download(fileId) {
+      calls.push({ method: 'download', fileId });
+      const file = files[fileId];
+      if (file === undefined) return { ok: false, errorCode: 404 };
+      const bytes = typeof file === 'string' ? new TextEncoder().encode(file) : new Uint8Array(file);
+      return { ok: true, bytes };
     },
     async sendDocument(chatId, filename, content, options = {}) {
       calls.push({ method: 'sendDocument', chatId, filename, content, options });

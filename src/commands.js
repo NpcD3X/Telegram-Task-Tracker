@@ -60,9 +60,24 @@ import { escapeHtml, messageLink, utcTimeLabel } from './telegram.js';
 import { enqueueOutbox } from './outbox.js';
 import { extractLinks, parseLink } from './links.js';
 import { reconcileNoticesForTask, reconcileReplyNotice, NOTICE_STATUS_LABELS } from './notices.js';
-import { storeTask } from './store.js';
+import { storeReply, storeTask } from './store.js';
 import { probeTasks, buildDeletedNotice } from './probe.js';
 import { taskTypeLabel } from './receipts.js';
+import {
+  IMPORT_ITEM_CAP,
+  IMPORT_MAX_BYTES,
+  applyImportChunk,
+  createImportBatch,
+  decodeImportText,
+  getImportBatch,
+  importStateCounts,
+  listImportBatches,
+  parseRows,
+  parseTelegramJson,
+  planImport,
+  retryImportFailed,
+  undoImportChunk,
+} from './import.js';
 import {
   ALL_PERMISSIONS,
   PERMISSIONS,
@@ -1458,6 +1473,7 @@ function adminHelp() {
 /admin logs user &lt;id&gt;   /admin usage
 /admin checks   /admin failed   /admin retry   /admin impact [page]
 /admin export   /admin audit [page]
+/admin import   (JSON, CSV or pasted rows; dry run, then confirm)
 /report [range]   /settings   /status   /backup   /retryfailed
 /setchat &lt;supergroup-id&gt;
 /topics   /maptopic &lt;topic&gt; &lt;Army&gt;   /setters
@@ -1510,6 +1526,7 @@ function adminHomeScreen(record, ctx, settings) {
       { text: 'Failed & outbox', callback_data: 'ad:failed' },
     ]);
     rows.push([{ text: 'Impact', callback_data: 'ad:impact:1' }]);
+    rows.push([{ text: 'Import', callback_data: 'ad:import' }]);
   }
   if (record.role === 'super_admin') {
     rows.push([{ text: 'Export members CSV', callback_data: 'ad:export' }]);
@@ -1864,6 +1881,341 @@ async function sendExportPrompt(db, chatId, record, ctx, dedupeKey) {
   );
 }
 
+
+// ---------------- Import pipeline (Admin management > Import) ----------------
+
+function importKey(userId) {
+  return `import_awaiting:${Number(userId)}`;
+}
+
+async function setImportAwaiting(db, userId, now) {
+  await db.run(
+    `INSERT INTO bot_state (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    [importKey(userId), String(now)],
+  );
+}
+
+async function clearImportAwaiting(db, userId) {
+  try {
+    await db.run('DELETE FROM bot_state WHERE key = ?', [importKey(userId)]);
+  } catch {
+    // No state table: nothing to clear.
+  }
+}
+
+async function importAwaiting(db, userId) {
+  try {
+    return await db.get('SELECT value FROM bot_state WHERE key = ?', [importKey(userId)]);
+  } catch {
+    return null;
+  }
+}
+
+function importCounts(text) {
+  try {
+    return JSON.parse(text ?? '{}');
+  } catch {
+    return {};
+  }
+}
+
+function importSummary(counts = {}) {
+  return [
+    `New: ${Number(counts.new ?? 0)}`,
+    `Duplicate: ${Number(counts.duplicate ?? 0)}`,
+    `Invalid: ${Number(counts.invalid ?? 0)}`,
+    `Skipped: service ${Number(counts.service ?? 0)}, edited ${Number(counts.edited ?? 0)}, deleted ${Number(counts.deleted ?? 0)}, no link ${Number(counts.no_link ?? 0)}, topic missing ${Number(counts.topic_missing ?? 0)}`,
+  ].join('\n');
+}
+
+async function sendImportHome(db, chatId, record, ctx, dedupeKey) {
+  if (!hasPermission(record, 'data')) {
+    await send(db, { chatId, text: 'You do not have the data permission.', dedupeKey, now: ctx.now });
+    return;
+  }
+  const listed = await listImportBatches(db, { limit: 5 });
+  const lines = [
+    '<b>Import</b>',
+    'Send a Telegram Desktop JSON export, a CSV file, or paste rows. Files must be 20 MB or smaller. Nothing is written until you confirm the dry run.',
+    'CSV/pasted header: chat_id,message_id,posted_at,topic_id,sender_id,kind,reply_to,links. Time zone: values without a zone are UTC.',
+  ];
+  if (!listed.ok) lines.push(SCHEMA_PENDING);
+  else if (listed.rows.length === 0) lines.push('No imports yet.');
+  const rows = [[{ text: 'Start import', callback_data: 'ad:import:new' }]];
+  for (const batch of listed.rows ?? []) {
+    const counts = importCounts(batch.counts);
+    rows.push([{
+      text: `${batch.id} · ${batch.status} · new ${Number(counts.new ?? 0)}`,
+      callback_data: `ad:import:view:${batch.id}`,
+    }]);
+  }
+  rows.push([{ text: 'Back', callback_data: 'ad:home' }]);
+  await send(db, {
+    chatId, text: lines.join('\n'), keyboard: rows, dedupeKey, now: ctx.now,
+  });
+}
+
+async function sendImportAwaiting(db, chatId, record, ctx, dedupeKey) {
+  if (!hasPermission(record, 'data')) {
+    await send(db, { chatId, text: 'You do not have the data permission.', dedupeKey, now: ctx.now });
+    return;
+  }
+  await setImportAwaiting(db, record.userId, ctx.now);
+  await send(db, {
+    chatId,
+    text: 'Send the JSON or CSV file now, or paste rows. Files over 20 MB are refused. Use Cancel to stop.',
+    keyboard: [[{ text: 'Cancel', callback_data: 'ad:import:cancel' }]],
+    dedupeKey,
+    now: ctx.now,
+  });
+}
+
+async function sendImportBatchView(db, chatId, record, ctx, batchId, dedupeKey) {
+  if (!hasPermission(record, 'data')) {
+    await send(db, { chatId, text: 'You do not have the data permission.', dedupeKey, now: ctx.now });
+    return;
+  }
+  const batch = await getImportBatch(db, batchId);
+  if (!batch) {
+    await send(db, { chatId, text: 'Import not found.', dedupeKey, now: ctx.now });
+    return;
+  }
+  const states = await importStateCounts(db, batch.id) ?? {};
+  const counts = importCounts(batch.counts);
+  const lines = [
+    `<b>Import ${escapeHtml(batch.id)}</b>`,
+    `<pre>Source: ${escapeHtml(batch.source)}
+Status: ${escapeHtml(batch.status)}
+${importSummary(counts)}
+Applied: ${Number(states.applied ?? 0)}
+Failed: ${Number(states.failed ?? 0)}
+Pending: ${Number(states.pending ?? 0)}
+Duplicate: ${Number(states.duplicate ?? 0)}
+Invalid: ${Number(states.invalid ?? 0)}
+Skipped: ${Number(states.skipped ?? 0)}</pre>`,
+  ];
+  const rows = [];
+  if (Number(states.pending ?? 0) > 0) {
+    rows.push([{ text: 'Continue import', callback_data: `ad:import:apply:${batch.id}` }]);
+  }
+  if (Number(states.failed ?? 0) > 0) {
+    rows.push([{ text: 'Retry failed rows', callback_data: `ad:import:retry:${batch.id}` }]);
+  }
+  if (Number(states.applied ?? 0) > 0) {
+    rows.push([{ text: 'Undo this import', callback_data: `ad:import:undo:${batch.id}` }]);
+  }
+  rows.push([{ text: 'Back', callback_data: 'ad:import' }]);
+  await send(db, {
+    chatId, text: lines.join('\n'), keyboard: rows, dedupeKey, now: ctx.now,
+  });
+}
+
+async function sendImportResult(db, chatId, record, ctx, batchId, result, dedupeKey) {
+  const states = result.states ?? await importStateCounts(db, batchId) ?? {};
+  const lines = [
+    `<b>Import ${escapeHtml(batchId)}</b>`,
+    `<pre>Applied: ${Number(states.applied ?? 0)}
+Failed: ${Number(states.failed ?? 0)}
+Pending: ${Number(states.pending ?? 0)}
+Duplicate: ${Number(states.duplicate ?? 0)}
+Invalid: ${Number(states.invalid ?? 0)}
+Skipped: ${Number(states.skipped ?? 0)}</pre>`,
+    result.remaining > 0
+      ? 'More rows are waiting. Continue when ready.'
+      : 'The import is finished.',
+  ];
+  const rows = [];
+  if (Number(states.pending ?? 0) > 0) {
+    rows.push([{ text: 'Continue import', callback_data: `ad:import:apply:${batchId}` }]);
+  }
+  if (Number(states.failed ?? 0) > 0) {
+    rows.push([{ text: 'Retry failed rows', callback_data: `ad:import:retry:${batchId}` }]);
+  }
+  if (Number(states.applied ?? 0) > 0) {
+    rows.push([{ text: 'Undo this import', callback_data: `ad:import:undo:${batchId}` }]);
+  }
+  rows.push([{ text: 'Import menu', callback_data: 'ad:import' }]);
+  await send(db, {
+    chatId, text: lines.join('\n'), keyboard: rows, dedupeKey, now: ctx.now,
+  });
+}
+
+async function sendImportUndoResult(db, chatId, record, ctx, batchId, result, dedupeKey) {
+  const states = result.states ?? await importStateCounts(db, batchId) ?? {};
+  const lines = [
+    `<b>Undo import ${escapeHtml(batchId)}</b>`,
+    `<pre>Removed: ${Number(result.removed ?? 0)}
+Still applied: ${Number(states.applied ?? 0)}
+Undone rows: ${Number(states.undone ?? 0)}</pre>`,
+    Number(states.applied ?? 0) > 0
+      ? 'More applied rows remain. Continue undo when ready.'
+      : 'The import is fully undone.',
+  ];
+  const rows = [];
+  if (Number(states.applied ?? 0) > 0) {
+    rows.push([{ text: 'Continue undo', callback_data: `ad:import:undo:${batchId}` }]);
+  }
+  rows.push([{ text: 'Import menu', callback_data: 'ad:import' }]);
+  await send(db, {
+    chatId, text: lines.join('\n'), keyboard: rows, dedupeKey, now: ctx.now,
+  });
+}
+
+/** Accept the file or pasted rows after /admin import has armed the next message. */
+export async function handleImportInput(db, message, ctx) {
+  const from = message?.from;
+  if (!from) return false;
+  const waiting = await importAwaiting(db, from.id);
+  if (!waiting) return false;
+  const text = typeof message.text === 'string' ? message.text : '';
+  if (text.trim().startsWith('/')) {
+    await clearImportAwaiting(db, from.id);
+    return false;
+  }
+  const gate = await gateFor(db, {
+    userId: from.id, adminIds: ctx.adminIds, policy: ctx.policy,
+  });
+  const record = await adminRecordFor(db, from.id, ctx);
+  if (!gate.reply) {
+    await clearImportAwaiting(db, from.id);
+    return true;
+  }
+  if (!record || !hasPermission(record, 'data')) {
+    await clearImportAwaiting(db, from.id);
+    await send(db, {
+      chatId: message.chat.id,
+      text: 'Import is for admins with the data permission.',
+      dedupeKey: `import:denied:${message.chat.id}:${message.message_id}`,
+      now: ctx.now,
+    });
+    return true;
+  }
+
+  let source = 'pasted';
+  let raw = text;
+  if (message.document) {
+    const document = message.document;
+    if (Number(document.file_size ?? 0) > IMPORT_MAX_BYTES) {
+      await clearImportAwaiting(db, from.id);
+      await send(db, {
+        chatId: message.chat.id,
+        text: 'That file is over the 20 MB import limit. Split it and try again.',
+        dedupeKey: `import:large:${message.chat.id}:${message.message_id}`,
+        now: ctx.now,
+      });
+      return true;
+    }
+    if (typeof ctx.telegram?.download !== 'function') {
+      await clearImportAwaiting(db, from.id);
+      await send(db, {
+        chatId: message.chat.id,
+        text: 'I cannot download files in this environment.',
+        dedupeKey: `import:download:${message.chat.id}:${message.message_id}`,
+        now: ctx.now,
+      });
+      return true;
+    }
+    const downloaded = await ctx.telegram.download(document.file_id);
+    if (!downloaded.ok) {
+      await clearImportAwaiting(db, from.id);
+      await send(db, {
+        chatId: message.chat.id,
+        text: 'I could not download that file. Try again.',
+        dedupeKey: `import:download:${message.chat.id}:${message.message_id}`,
+        now: ctx.now,
+      });
+      return true;
+    }
+    if (downloaded.bytes.length > IMPORT_MAX_BYTES) {
+      await clearImportAwaiting(db, from.id);
+      await send(db, {
+        chatId: message.chat.id,
+        text: 'That file is over the 20 MB import limit. Split it and try again.',
+        dedupeKey: `import:large-bytes:${message.chat.id}:${message.message_id}`,
+        now: ctx.now,
+      });
+      return true;
+    }
+    raw = decodeImportText(downloaded.bytes);
+    const name = String(document.file_name ?? '').toLowerCase();
+    source = name.endsWith('.json') || raw.trim().startsWith('{') ? 'telegram_json' : 'csv';
+  }
+  await clearImportAwaiting(db, from.id);
+
+  const defaultChatId = await supergroupChatId(db);
+  const parsed = source === 'telegram_json'
+    ? parseTelegramJson(raw, { defaultChatId })
+    : parseRows(raw, { defaultChatId });
+  if (!parsed.ok) {
+    await send(db, {
+      chatId: message.chat.id,
+      text: `Import dry run failed: ${escapeHtml(parsed.error)}.`,
+      dedupeKey: `import:error:${message.chat.id}:${message.message_id}`,
+      now: ctx.now,
+    });
+    return true;
+  }
+  if (parsed.items.length > IMPORT_ITEM_CAP) {
+    await send(db, {
+      chatId: message.chat.id,
+      text: `That import has ${parsed.items.length} rows; the limit is ${IMPORT_ITEM_CAP}. Split it.`,
+      dedupeKey: `import:cap:${message.chat.id}:${message.message_id}`,
+      now: ctx.now,
+    });
+    return true;
+  }
+  const plan = await planImport(db, { items: parsed.items, defaultChatId });
+  for (const key of ['service', 'edited', 'deleted', 'invalid', 'no_link']) {
+    plan.counts[key] = Number(plan.counts[key] ?? 0) + Number(parsed.counts?.[key] ?? 0);
+  }
+  const made = await createImportBatch(db, {
+    source,
+    createdBy: from.id,
+    now: ctx.now,
+    items: plan.items,
+    counts: plan.counts,
+  });
+  if (!made.ok) {
+    await send(db, {
+      chatId: message.chat.id,
+      text: 'Import needs the 0005 schema update before it can store a dry run.',
+      dedupeKey: `import:schema:${message.chat.id}:${message.message_id}`,
+      now: ctx.now,
+    });
+    return true;
+  }
+  await appendAudit(db, {
+    actorUserId: from.id,
+    action: 'import_preview',
+    targetType: 'import',
+    targetId: made.id,
+    reason: null,
+    details: made.counts,
+    at: ctx.now,
+  });
+  await logActivity(db, {
+    ts: ctx.now,
+    actorId: from.id,
+    actorRole: gate.role,
+    kind: 'system',
+    action: 'import_preview',
+    outcome: 'replied',
+    reason: `${made.id} new ${Number(made.counts.new ?? 0)}`,
+  });
+  const preview = `<b>Import dry run ${escapeHtml(made.id)}</b>
+<pre>Source: ${escapeHtml(source)}
+${importSummary(made.counts)}
+Total stored items: ${plan.items.length}
+Time zone: UTC (values without a zone are treated as UTC)</pre>
+Nothing is written yet. Confirm to apply in small resumable chunks.`;
+  await sendConfirm(
+    db, message.chat.id, preview, `import_apply:${made.id}`, record, ctx,
+    `import:preview:${message.chat.id}:${message.message_id}`,
+  );
+  return true;
+}
+
 async function toggleAdminPermission(db, chatId, record, ctx, targetId, permission, dedupeKey) {
   if (record.role !== 'super_admin') {
     await send(db, {
@@ -1993,6 +2345,21 @@ async function adminManagementCommand(db, message, args, ctx, gate) {
         : 'Restore replies? The member and admin switches will be turned off.',
       action, record, ctx, dedupe(`:${action}`),
     );
+    return;
+  }
+  if (action === 'import') {
+    if (record.role !== 'super_admin' && !hasPermission(record, 'data')) {
+      await send(db, { chatId, text: 'You do not have the data permission.', dedupeKey: dedupe(':denied'), now: ctx.now });
+      return;
+    }
+    if (String(args[1] ?? '').toLowerCase() === 'undo' && args[2]) {
+      await sendConfirm(
+        db, chatId, `Undo import ${escapeHtml(args[2])}?`,
+        `import_undo:${args[2]}`, record, ctx, dedupe(':import:undo'),
+      );
+      return;
+    }
+    await sendImportHome(db, chatId, record, ctx, dedupe(':import'));
     return;
   }
   if (action === 'logs') {
@@ -2402,6 +2769,56 @@ async function handleAdminCallback(db, callback, parts, ctx, gate) {
       await answer(say);
       return;
     }
+    if (taken.action.startsWith('import_apply:')) {
+      const batchId = taken.action.slice('import_apply:'.length);
+      const result = await applyImportChunk(db, { id: batchId, now: ctx.now });
+      if (!result.ok) {
+        await answer(`Import failed: ${result.error}`);
+        return;
+      }
+      await appendAudit(db, {
+        actorUserId: record.userId,
+        action: 'import_apply',
+        targetType: 'import',
+        targetId: batchId,
+        reason: null,
+        details: { applied: result.applied, failed: result.failed, remaining: result.remaining },
+        at: ctx.now,
+      });
+      await logActivity(db, {
+        ts: ctx.now, actorId: record.userId, actorRole: record.role,
+        kind: 'system', action: 'import_apply', outcome: 'replied',
+        reason: `${batchId} applied ${result.applied} remaining ${result.remaining}`,
+      });
+      await sendImportResult(db, chatId, record, ctx, batchId, result, dedupe('yes:import'));
+      await answer('Applied.');
+      return;
+    }
+    if (taken.action.startsWith('import_undo:')) {
+      const batchId = taken.action.slice('import_undo:'.length);
+      const result = await undoImportChunk(db, { id: batchId, now: ctx.now });
+      if (!result.ok) {
+        await answer(`Undo failed: ${result.error}`);
+        return;
+      }
+      await appendAudit(db, {
+        actorUserId: record.userId,
+        action: 'import_undo',
+        targetType: 'import',
+        targetId: batchId,
+        reason: null,
+        details: { removed: result.removed, remaining: result.remaining },
+        at: ctx.now,
+      });
+      await logActivity(db, {
+        ts: ctx.now, actorId: record.userId, actorRole: record.role,
+        kind: 'system', action: 'import_undo', outcome: 'replied',
+        reason: `${batchId} removed ${result.removed} remaining ${result.remaining}`,
+      });
+      await sendImportUndoResult(db, chatId, record, ctx, batchId, result, dedupe('yes:import:undo'));
+      await answer('Undone.');
+      return;
+    }
     const result = await applyAdminConfirm(db, record, taken.action, ctx, chatId, dedupe('yes'));
     await send(db, {
       chatId: taken.action === 'export_csv' ? record.userId : chatId,
@@ -2472,6 +2889,68 @@ async function handleAdminCallback(db, callback, parts, ctx, gate) {
       chat: { id: chatId }, message_id: callback.message?.message_id ?? 0,
     }, [], ctx);
     await answer('Checked.');
+    return;
+  }
+  if (section === 'import') {
+    if (!hasPermission(record, 'data')) {
+      await answer('Not allowed.');
+      return;
+    }
+    const sub = a;
+    if (!sub) {
+      await sendImportHome(db, chatId, record, ctx, dedupe('import'));
+    } else if (sub === 'new') {
+      await sendImportAwaiting(db, chatId, record, ctx, dedupe('import:new'));
+    } else if (sub === 'cancel') {
+      await clearImportAwaiting(db, record.userId);
+      await send(db, {
+        chatId, text: 'Import cancelled.', dedupeKey: dedupe('import:cancel'), now: ctx.now,
+      });
+    } else if (sub === 'view' && b) {
+      await sendImportBatchView(db, chatId, record, ctx, b, dedupe(`import:view:${b}`));
+    } else if (sub === 'apply' && b) {
+      const result = await applyImportChunk(db, { id: b, now: ctx.now });
+      if (!result.ok) {
+        await send(db, {
+          chatId,
+          text: `Import could not continue: ${escapeHtml(result.error)}.`,
+          dedupeKey: dedupe(`import:apply:${b}:error`),
+          now: ctx.now,
+        });
+      } else {
+        await appendAudit(db, {
+          actorUserId: record.userId,
+          action: 'import_apply',
+          targetType: 'import',
+          targetId: b,
+          reason: null,
+          details: { applied: result.applied, failed: result.failed, remaining: result.remaining },
+          at: ctx.now,
+        });
+        await logActivity(db, {
+          ts: ctx.now, actorId: record.userId, actorRole: record.role,
+          kind: 'system', action: 'import_apply', outcome: 'replied',
+          reason: `${b} applied ${result.applied} remaining ${result.remaining}`,
+        });
+        await sendImportResult(db, chatId, record, ctx, b, result, dedupe(`import:apply:${b}`));
+      }
+    } else if (sub === 'retry' && b) {
+      const retried = await retryImportFailed(db, { id: b });
+      if (!retried.ok) {
+        await answer('Retry failed: schema update pending.');
+      } else {
+        await sendImportBatchView(db, chatId, record, ctx, b, dedupe(`import:retry:${b}`));
+        await answer(`Retried ${retried.retried} rows.`);
+      }
+    } else if (sub === 'undo' && b) {
+      await sendConfirm(
+        db, chatId, `Undo import ${escapeHtml(b)}? This removes rows created by it.`,
+        `import_undo:${b}`, record, ctx, dedupe(`import:undo:${b}`),
+      );
+    } else {
+      await sendImportHome(db, chatId, record, ctx, dedupe('import:home'));
+    }
+    await answer(undefined);
     return;
   }
   if (section === 'logs') {
