@@ -1519,34 +1519,44 @@ function onOff(value) {
   return value ? 'on' : 'off';
 }
 
+/** Lay buttons out two per row; a trailing odd button gets a row to itself. */
+function pairRows(buttons) {
+  const rows = [];
+  for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
+  return rows;
+}
+
 function adminHomeScreen(record, ctx, settings) {
   const switches = ctx.policy?.switches ?? readSwitches(settings);
-  const rows = [];
+  const buttons = [];
   if (hasPermission(record, 'data')) {
-    rows.push([{ text: 'Sync status', callback_data: 'ad:sync' }]);
-    rows.push([
+    buttons.push(
+      { text: 'Sync status', callback_data: 'ad:sync' },
       { text: 'Data checks', callback_data: 'ad:checks' },
       { text: 'Failed & outbox', callback_data: 'ad:failed' },
-    ]);
-    rows.push([{ text: 'Impact', callback_data: 'ad:impact:1' }]);
-    rows.push([{ text: 'Import', callback_data: 'ad:import' }]);
+      { text: 'Impact', callback_data: 'ad:impact:1' },
+      { text: 'Import', callback_data: 'ad:import' },
+    );
   }
   if (record.role === 'super_admin') {
-    rows.push([{ text: 'Export members CSV', callback_data: 'ad:export' }]);
+    buttons.push({ text: 'Export CSV', callback_data: 'ad:export' });
   }
   if (hasPermission(record, 'settings')) {
-    rows.push([{ text: 'Diagnostics', callback_data: 'ad:diag' }]);
-    rows.push([{ text: 'Switches', callback_data: 'ad:switches' }]);
-    rows.push([
+    buttons.push(
+      { text: 'Diagnostics', callback_data: 'ad:diag' },
+      { text: 'Switches', callback_data: 'ad:switches' },
       { text: 'Silence everyone', callback_data: 'ad:panic' },
       { text: 'Restore replies', callback_data: 'ad:restore' },
-    ]);
+    );
   }
   if (record.role === 'super_admin') {
-    rows.push([{ text: 'Audit log', callback_data: 'ad:audit:1' }]);
-    rows.push([{ text: 'Logs', callback_data: 'ad:logs' }]);
-    rows.push([{ text: 'Admins', callback_data: 'ad:admins' }]);
+    buttons.push(
+      { text: 'Audit log', callback_data: 'ad:audit:1' },
+      { text: 'Logs', callback_data: 'ad:logs' },
+      { text: 'Admins', callback_data: 'ad:admins' },
+    );
   }
+  const rows = pairRows(buttons);
   rows.push([{ text: 'Main menu', callback_data: 'k:h' }]);
   const lines = [
     '<b>Admin management</b>',
@@ -1692,8 +1702,9 @@ async function sendSwitches(db, chatId, record, ctx, dedupeKey) {
 chat_messages_enabled = ${onOff(settings.chat_messages_enabled)}
 silent_members = ${onOff(switches.members)}
 silent_admins = ${onOff(switches.admins)}
-silent_everyone = ${onOff(switches.everyone)}</pre>
-Each change asks for confirmation.`,
+silent_everyone = ${onOff(switches.everyone)}
+
+Each change asks for confirmation.</pre>`,
     keyboard: [
       [{ text: `Trial mode: ${onOff(settings.trial_mode)}`, callback_data: 'ad:sw:trial_mode' }],
       [{ text: `Group messages: ${onOff(settings.chat_messages_enabled)}`, callback_data: 'ad:sw:chat_messages_enabled' }],
@@ -1721,8 +1732,10 @@ async function sendLogs(db, chatId, record, ctx, filter, page, dedupeKey) {
       { text: 'Denied', callback_data: 'ad:logs:denied:1' },
       { text: 'Silenced', callback_data: 'ad:logs:silenced:1' },
     ],
-    [{ text: 'All', callback_data: 'ad:logs:all:1' }],
-    [{ text: 'Usage, last 7 days', callback_data: 'ad:usage' }],
+    [
+      { text: 'All', callback_data: 'ad:logs:all:1' },
+      { text: 'Usage, 7 days', callback_data: 'ad:usage' },
+    ],
   ];
   const nav = [];
   if (view.pages > 1) {
@@ -1733,7 +1746,7 @@ async function sendLogs(db, chatId, record, ctx, filter, page, dedupeKey) {
   rows.push([{ text: 'Back', callback_data: 'ad:home' }]);
   await send(db, {
     chatId,
-    text: `${view.text}\nPer-user first/last seen: /admin logs user &lt;id&gt;.`,
+    text: view.text,
     keyboard: rows,
     dedupeKey,
     now: ctx.now,

@@ -514,24 +514,29 @@ export async function syncStatus(db, {
     && outbox === 0
     && !(webhook.known && webhook.error)
     && schemaPending.length === 0;
+  let recent;
+  if (audit === null) {
+    recent = 'schema update pending';
+  } else if (audit.length === 0) {
+    recent = 'none';
+  } else {
+    recent = audit.map((row) => `${shortTime(row.at)} ${row.action} by ${row.actor_user_id ?? '?'}`).join('\n  ');
+  }
   const lines = [
     `<b>Sync status</b> — ${ok ? 'up to date' : 'NOT up to date'}`,
-    'Rule: 0 failed updates, 0 unsent outbox rows, no webhook error, and the 0004 schema present.',
     `<pre>Failed updates: ${failed ?? '?'}${failedLast?.last_error ? ` (last: ${escapeText(failedLast.last_error)})` : ''}
 Outbox pending: ${outbox ?? '?'}
 Webhook: ${escapeText(webhook.text)}
 Last digest: ${shortTime(digestRow?.value)}
 Last update: ${shortTime(lastUpdateRow?.value)}
 Last import: ${importRow ? `${escapeText(importRow.status ?? '?')} ${shortTime(importRow.created_at)} (${escapeText(importRow.source ?? '?')})` : (schemaPending.includes('import_batches') ? 'schema update pending' : 'none yet')}
-Schema: ${schemaPending.length === 0 ? '0004 present' : `schema update pending: ${schemaPending.join(', ')}`}</pre>`,
+Schema: ${schemaPending.length === 0 ? '0004 present' : `schema update pending: ${schemaPending.join(', ')}`}
+
+Rule: 0 failed updates, 0 unsent outbox rows,
+no webhook error, 0004 schema present.
+
+Recent changes: ${recent}</pre>`,
   ];
-  if (audit === null) {
-    lines.push('Recent changes: schema update pending.');
-  } else if (audit.length === 0) {
-    lines.push('Recent changes: none.');
-  } else {
-    lines.push(`Recent changes: ${audit.map((row) => `${shortTime(row.at)} ${row.action} by ${row.actor_user_id ?? '?'}`).join('; ')}`);
-  }
   return {
     ok, text: lines.join('\n'), failed, outbox, webhook, schemaPending,
   };
@@ -555,9 +560,17 @@ Settings read: ${switches.failed ? 'FAILED (members silent, admins on)' : 'ok'}
 silent_members: ${switches.members ? 'on' : 'off'}
 silent_admins: ${switches.admins ? 'on' : 'off'}
 silent_everyone: ${switches.everyone ? 'on' : 'off'}
-trial_mode: ${settings?.trial_mode ? 'on' : 'off'}</pre>`,
-    'Rule order: FORCE_REPLIES, super admin, missing SUPER_ADMIN_ID (admins reply), unreadable settings (members silent), everyone, admins, members.',
-    'The super admin is never silenced. Admin management never prints env values.',
+trial_mode: ${settings?.trial_mode ? 'on' : 'off'}
+
+Rule order:
+1 FORCE_REPLIES
+2 super admin
+3 missing SUPER_ADMIN_ID (admins reply)
+4 unreadable settings (members silent)
+5 everyone, then admins, then members
+
+The super admin is never silenced.
+Env values are never printed.</pre>`,
   ];
   return lines.join('\n');
 }
@@ -602,21 +615,20 @@ export async function activityView(db, {
        ORDER BY id DESC LIMIT ? OFFSET ?`,
       [size, (current - 1) * size],
     );
-    const lines = [`<b>Activity log — ${escapeText(selected)}</b>`];
+    const body = [];
     if (rows.length === 0) {
-      lines.push('No entries.');
+      body.push('No entries.');
     } else {
-      const table = rows.map((row) => [
-        logTime(row.ts),
-        `${row.actor_role ?? '?'} ${row.actor_id ?? '?'}`,
-        row.kind,
-        row.action ?? '',
-        row.outcome,
-        row.reason ?? '',
-      ].join(' · '));
-      lines.push(`<pre>${escapeText(table.join('\n'))}</pre>`);
+      for (const row of rows) {
+        body.push(`${logTime(row.ts)}  ${row.actor_role ?? '?'} ${row.actor_id ?? '?'}`);
+        body.push(`  ${[row.kind, row.action, row.outcome, row.reason].filter(Boolean).join(' · ')}`);
+      }
     }
-    lines.push(`Page ${current}/${pages} · ${total} entries`);
+    body.push('', `Page ${current}/${pages} · ${total} entries`, 'Per-user first/last seen:', '/admin logs user <id>');
+    const lines = [
+      `<b>Activity log — ${escapeText(selected)}</b>`,
+      `<pre>${escapeText(body.join('\n'))}</pre>`,
+    ];
     return {
       ok: true, filter: selected, page: current, pages, total, text: lines.join('\n'),
     };
