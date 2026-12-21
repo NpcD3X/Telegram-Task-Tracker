@@ -18,6 +18,7 @@ import { queueDailyTaskReceipt } from './receipts.js';
 import { runDeletedCheck } from './probe.js';
 import { logActivity, pruneActivity } from './admin.js';
 import { readSettings } from './settings.js';
+import { continueImportWork } from './import.js';
 import { addDays, utcDay } from './scoring.js';
 import { escapeHtml } from './telegram.js';
 
@@ -156,6 +157,7 @@ async function weeklyBackup(db, adminIds, now) {
 export async function runCron(controller, db, {
   telegram = null,
   adminIds = [],
+  superAdminId = null,
   now = null,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   deletedCheck = true,
@@ -199,6 +201,15 @@ export async function runCron(controller, db, {
     });
   }
 
+  let importWork = null;
+  try {
+    importWork = await continueImportWork(db, {
+      now: seconds, superAdminId,
+    });
+  } catch {
+    // Import work never stops the rest of the cron.
+  }
+
   const drained = await drainOutbox(db, {
     telegram,
     now: seconds,
@@ -213,6 +224,7 @@ export async function runCron(controller, db, {
     backup: weekday === 1 && hour === 0 && minute === 30,
     purge: hour === 3 && minute === 0,
     pruned,
+    importWork,
     drained,
   };
 }

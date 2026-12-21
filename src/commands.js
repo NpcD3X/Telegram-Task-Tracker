@@ -66,7 +66,7 @@ import { taskTypeLabel } from './receipts.js';
 import {
   IMPORT_ITEM_CAP,
   IMPORT_MAX_BYTES,
-  applyImportChunk,
+  cancelImportBatch,
   createImportBatch,
   decodeImportText,
   getImportBatch,
@@ -74,9 +74,12 @@ import {
   listImportBatches,
   parseRows,
   parseTelegramJson,
+  pauseImportBatch,
   planImport,
   retryImportFailed,
-  undoImportChunk,
+  runImportChunk,
+  startImportBatch,
+  startImportUndo,
 } from './import.js';
 import {
   ALL_PERMISSIONS,
@@ -1971,6 +1974,20 @@ async function sendImportAwaiting(db, chatId, record, ctx, dedupeKey) {
   });
 }
 
+async function sendImportStarted(db, chatId, record, ctx, batchId, kind, dedupeKey) {
+  const running = kind === 'undo' ? 'Undo is running' : 'Import is running';
+  const text = `${running} for ${escapeHtml(batchId)}. The every-minute cron continues it in small chunks. Use Continue now for one more chunk, Pause to stop, or View for counts.`;
+  const rows = [[{
+    text: kind === 'undo' ? 'Continue undo now' : 'Continue now',
+    callback_data: kind === 'undo' ? `ad:import:undo-now:${batchId}` : `ad:import:apply:${batchId}`,
+  }]];
+  rows.push([{ text: 'Pause', callback_data: `ad:import:pause:${batchId}` }]);
+  rows.push([{ text: 'View', callback_data: `ad:import:view:${batchId}` }]);
+  await send(db, {
+    chatId, text, keyboard: rows, dedupeKey, now: ctx.now,
+  });
+}
+
 async function sendImportBatchView(db, chatId, record, ctx, batchId, dedupeKey) {
   if (!hasPermission(record, 'data')) {
     await send(db, { chatId, text: 'You do not have the data permission.', dedupeKey, now: ctx.now });
@@ -1996,13 +2013,20 @@ Invalid: ${Number(states.invalid ?? 0)}
 Skipped: ${Number(states.skipped ?? 0)}</pre>`,
   ];
   const rows = [];
-  if (Number(states.pending ?? 0) > 0) {
-    rows.push([{ text: 'Continue import', callback_data: `ad:import:apply:${batch.id}` }]);
+  if (['running', 'paused', 'undoing'].includes(batch.status) && Number(states.pending ?? 0) > 0) {
+    rows.push([{
+      text: batch.status === 'undoing' ? 'Continue undo now' : 'Continue now',
+      callback_data: batch.status === 'undoing'
+        ? `ad:import:undo-now:${batch.id}`
+        : `ad:import:apply:${batch.id}`,
+    }]);
+    rows.push([{ text: 'Pause', callback_data: `ad:import:pause:${batch.id}` }]);
+    rows.push([{ text: 'Cancel import', callback_data: `ad:import:cancel:${batch.id}` }]);
   }
   if (Number(states.failed ?? 0) > 0) {
     rows.push([{ text: 'Retry failed rows', callback_data: `ad:import:retry:${batch.id}` }]);
   }
-  if (Number(states.applied ?? 0) > 0) {
+  if (Number(states.applied ?? 0) > 0 && batch.status !== 'undoing') {
     rows.push([{ text: 'Undo this import', callback_data: `ad:import:undo:${batch.id}` }]);
   }
   rows.push([{ text: 'Back', callback_data: 'ad:import' }]);
@@ -2022,19 +2046,23 @@ Duplicate: ${Number(states.duplicate ?? 0)}
 Invalid: ${Number(states.invalid ?? 0)}
 Skipped: ${Number(states.skipped ?? 0)}</pre>`,
     result.remaining > 0
-      ? 'More rows are waiting. Continue when ready.'
-      : 'The import is finished.',
+      ? 'More rows are waiting. The cron continues automatically; Continue now applies one more chunk.'
+      : 'The import is finished. The finish message is sent once by the cron.',
   ];
+  const current = result.batch ?? await getImportBatch(db, batchId);
   const rows = [];
   if (Number(states.pending ?? 0) > 0) {
-    rows.push([{ text: 'Continue import', callback_data: `ad:import:apply:${batchId}` }]);
+    rows.push([{ text: 'Continue now', callback_data: `ad:import:apply:${batchId}` }]);
+    rows.push([{ text: 'Pause', callback_data: `ad:import:pause:${batchId}` }]);
+    rows.push([{ text: 'Cancel import', callback_data: `ad:import:cancel:${batchId}` }]);
   }
   if (Number(states.failed ?? 0) > 0) {
     rows.push([{ text: 'Retry failed rows', callback_data: `ad:import:retry:${batchId}` }]);
   }
-  if (Number(states.applied ?? 0) > 0) {
+  if (Number(states.applied ?? 0) > 0 && current?.status !== 'undone' && current?.status !== 'undoing') {
     rows.push([{ text: 'Undo this import', callback_data: `ad:import:undo:${batchId}` }]);
   }
+  rows.push([{ text: 'View', callback_data: `ad:import:view:${batchId}` }]);
   rows.push([{ text: 'Import menu', callback_data: 'ad:import' }]);
   await send(db, {
     chatId, text: lines.join('\n'), keyboard: rows, dedupeKey, now: ctx.now,
@@ -2771,52 +2799,52 @@ async function handleAdminCallback(db, callback, parts, ctx, gate) {
     }
     if (taken.action.startsWith('import_apply:')) {
       const batchId = taken.action.slice('import_apply:'.length);
-      const result = await applyImportChunk(db, { id: batchId, now: ctx.now });
-      if (!result.ok) {
-        await answer(`Import failed: ${result.error}`);
+      const started = await startImportBatch(db, { id: batchId });
+      if (!started.ok) {
+        await answer(`Import could not start: ${started.error}`);
         return;
       }
       await appendAudit(db, {
         actorUserId: record.userId,
-        action: 'import_apply',
+        action: 'import_start',
         targetType: 'import',
         targetId: batchId,
         reason: null,
-        details: { applied: result.applied, failed: result.failed, remaining: result.remaining },
+        details: { status: 'running' },
         at: ctx.now,
       });
       await logActivity(db, {
         ts: ctx.now, actorId: record.userId, actorRole: record.role,
-        kind: 'system', action: 'import_apply', outcome: 'replied',
-        reason: `${batchId} applied ${result.applied} remaining ${result.remaining}`,
+        kind: 'system', action: 'import_start', outcome: 'replied',
+        reason: `${batchId} running`,
       });
-      await sendImportResult(db, chatId, record, ctx, batchId, result, dedupe('yes:import'));
-      await answer('Applied.');
+      await sendImportStarted(db, chatId, record, ctx, batchId, 'apply', dedupe('yes:import'));
+      await answer('Started.');
       return;
     }
     if (taken.action.startsWith('import_undo:')) {
       const batchId = taken.action.slice('import_undo:'.length);
-      const result = await undoImportChunk(db, { id: batchId, now: ctx.now });
-      if (!result.ok) {
-        await answer(`Undo failed: ${result.error}`);
+      const started = await startImportUndo(db, { id: batchId });
+      if (!started.ok) {
+        await answer(`Undo could not start: ${started.error}`);
         return;
       }
       await appendAudit(db, {
         actorUserId: record.userId,
-        action: 'import_undo',
+        action: 'import_undo_start',
         targetType: 'import',
         targetId: batchId,
         reason: null,
-        details: { removed: result.removed, remaining: result.remaining },
+        details: { status: 'undoing' },
         at: ctx.now,
       });
       await logActivity(db, {
         ts: ctx.now, actorId: record.userId, actorRole: record.role,
-        kind: 'system', action: 'import_undo', outcome: 'replied',
-        reason: `${batchId} removed ${result.removed} remaining ${result.remaining}`,
+        kind: 'system', action: 'import_undo_start', outcome: 'replied',
+        reason: `${batchId} undoing`,
       });
-      await sendImportUndoResult(db, chatId, record, ctx, batchId, result, dedupe('yes:import:undo'));
-      await answer('Undone.');
+      await sendImportStarted(db, chatId, record, ctx, batchId, 'undo', dedupe('yes:import:undo'));
+      await answer('Undo started.');
       return;
     }
     const result = await applyAdminConfirm(db, record, taken.action, ctx, chatId, dedupe('yes'));
@@ -2901,15 +2929,24 @@ async function handleAdminCallback(db, callback, parts, ctx, gate) {
       await sendImportHome(db, chatId, record, ctx, dedupe('import'));
     } else if (sub === 'new') {
       await sendImportAwaiting(db, chatId, record, ctx, dedupe('import:new'));
+    } else if (sub === 'cancel' && b) {
+      await cancelImportBatch(db, { id: b });
+      await sendImportBatchView(db, chatId, record, ctx, b, dedupe(`import:cancel:${b}`));
+      await answer('Cancelled.');
+      return;
     } else if (sub === 'cancel') {
       await clearImportAwaiting(db, record.userId);
       await send(db, {
         chatId, text: 'Import cancelled.', dedupeKey: dedupe('import:cancel'), now: ctx.now,
       });
+      await answer('Cancelled.');
+      return;
     } else if (sub === 'view' && b) {
       await sendImportBatchView(db, chatId, record, ctx, b, dedupe(`import:view:${b}`));
     } else if (sub === 'apply' && b) {
-      const result = await applyImportChunk(db, { id: b, now: ctx.now });
+      const result = await runImportChunk(db, {
+        id: b, now: ctx.now, kind: 'apply', superAdminId: ctx.policy?.superAdminId ?? null,
+      });
       if (!result.ok) {
         await send(db, {
           chatId,
@@ -2917,6 +2954,8 @@ async function handleAdminCallback(db, callback, parts, ctx, gate) {
           dedupeKey: dedupe(`import:apply:${b}:error`),
           now: ctx.now,
         });
+      } else if (result.busy) {
+        await answer('Another tick is running. Try again shortly.');
       } else {
         await appendAudit(db, {
           actorUserId: record.userId,
@@ -2933,7 +2972,42 @@ async function handleAdminCallback(db, callback, parts, ctx, gate) {
           reason: `${b} applied ${result.applied} remaining ${result.remaining}`,
         });
         await sendImportResult(db, chatId, record, ctx, b, result, dedupe(`import:apply:${b}`));
+        await answer('Applied one chunk.');
       }
+    } else if (sub === 'undo-now' && b) {
+      const result = await runImportChunk(db, {
+        id: b, now: ctx.now, kind: 'undo', superAdminId: ctx.policy?.superAdminId ?? null,
+      });
+      if (!result.ok) {
+        await answer(`Undo could not continue: ${result.error}.`);
+      } else if (result.busy) {
+        await answer('Another tick is running. Try again shortly.');
+      } else {
+        await appendAudit(db, {
+          actorUserId: record.userId,
+          action: 'import_undo',
+          targetType: 'import',
+          targetId: b,
+          reason: null,
+          details: { removed: result.removed, remaining: result.remaining },
+          at: ctx.now,
+        });
+        await logActivity(db, {
+          ts: ctx.now, actorId: record.userId, actorRole: record.role,
+          kind: 'system', action: 'import_undo', outcome: 'replied',
+          reason: `${b} removed ${result.removed} remaining ${result.remaining}`,
+        });
+        await sendImportUndoResult(db, chatId, record, ctx, b, result, dedupe(`import:undo-now:${b}`));
+        await answer('Undid one chunk.');
+      }
+    } else if (sub === 'pause' && b) {
+      await pauseImportBatch(db, { id: b });
+      await sendImportBatchView(db, chatId, record, ctx, b, dedupe(`import:pause:${b}`));
+      await answer('Paused.');
+    } else if (sub === 'cancel' && b) {
+      await cancelImportBatch(db, { id: b });
+      await sendImportBatchView(db, chatId, record, ctx, b, dedupe(`import:cancel:${b}`));
+      await answer('Cancelled.');
     } else if (sub === 'retry' && b) {
       const retried = await retryImportFailed(db, { id: b });
       if (!retried.ok) {

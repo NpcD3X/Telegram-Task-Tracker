@@ -10,8 +10,10 @@ import {
 } from './helpers/updates.mjs';
 import { processUpdate } from '../src/webhook.js';
 import { fakeTelegram } from '../src/telegram.js';
+import { runCron } from '../src/cron.js';
 import {
-  createImportBatch, decodeImportText, parseCsv, parseRows, planImport,
+  claimImportBatch, continueImportWork, createImportBatch, decodeImportText,
+  parseCsv, parseRows, planImport, startImportBatch,
 } from '../src/import.js';
 
 const SUPER_ID = 900;
@@ -124,18 +126,29 @@ test('CSV dry run shows counts, then confirm applies new rows and skips duplicat
 
     const batchId = batchFrom(dry.text);
     const applied = await press(world, `ad:yes:${tokenFrom(dry.params)}`);
-    assert.match(applied.text, new RegExp(`Import ${batchId}`));
-    assert.match(applied.text, /Applied: 2/);
-    assert.match(applied.text, /Pending: 0/);
+    assert.match(applied.text, /Import is running/);
+    assert.equal((await world.adapter.get('SELECT COUNT(*) AS n FROM tasks')).n, 1, 'apply only starts the batch');
+    await runCron(null, world.adapter, {
+      telegram: fakeTelegram(), adminIds: [ADMIN_ID], superAdminId: SUPER_ID,
+      now: telegramDate('2026-06-20', '12:01:00'), sleep: async () => {}, deletedCheck: false,
+    });
     const tasks = await world.adapter.all('SELECT message_id FROM tasks ORDER BY message_id');
     assert.deepEqual(tasks.map((row) => row.message_id), [1, 5]);
     const replies = await world.adapter.all('SELECT message_id, reply_to_message_id FROM replies ORDER BY message_id');
     assert.deepEqual(replies.map((row) => [row.message_id, row.reply_to_message_id]), [[10, 1]]);
+    const finished = await world.adapter.get(
+      'SELECT COUNT(*) AS n FROM outbox WHERE dedupe_key = ?', [`import-finished:${batchId}`],
+    );
+    assert.equal(Number(finished.n), 1);
 
     const undoPrompt = await press(world, `ad:import:undo:${batchId}`);
     assert.match(undoPrompt.text, new RegExp(`Undo import ${batchId}`));
     const undone = await press(world, `ad:yes:${tokenFrom(undoPrompt.params)}`);
-    assert.match(undone.text, /Removed: 2/);
+    assert.match(undone.text, /Undo is running/);
+    await runCron(null, world.adapter, {
+      telegram: fakeTelegram(), adminIds: [ADMIN_ID], superAdminId: SUPER_ID,
+      now: telegramDate('2026-06-20', '12:02:00'), sleep: async () => {}, deletedCheck: false,
+    });
     const after = await world.adapter.all('SELECT message_id FROM tasks ORDER BY message_id');
     assert.deepEqual(after.map((row) => row.message_id), [5], 'undo keeps the pre-existing duplicate');
     assert.equal((await world.adapter.get('SELECT COUNT(*) AS n FROM replies')).n, 0);
@@ -160,18 +173,24 @@ test('a half-finished import resumes in chunks and retries failed rows', async (
       `CREATE TRIGGER fail_import_task BEFORE INSERT ON tasks
        WHEN NEW.message_id = 23 BEGIN SELECT RAISE(ABORT, 'synthetic'); END`,
     );
-    const first = await press(world, `ad:yes:${tokenFrom(dry.params)}`);
-    assert.match(first.text, /Applied: 4/);
-    assert.match(first.text, /Failed: 1/);
-    assert.match(first.text, /Pending: 2/);
-    assert.ok(buttons(first.params).some((button) => button.callback_data === `ad:import:apply:${batchId}`));
+    await press(world, `ad:yes:${tokenFrom(dry.params)}`);
+    const tick = (minute) => runCron(null, world.adapter, {
+      telegram: fakeTelegram(), adminIds: [ADMIN_ID], superAdminId: SUPER_ID,
+      now: telegramDate('2026-06-20', `12:${String(minute).padStart(2, '0')}:00`),
+      sleep: async () => {}, deletedCheck: false,
+    });
+    await tick(1);
+    assert.equal((await world.adapter.get('SELECT COUNT(*) AS n FROM tasks WHERE message_id >= 20 AND message_id <= 26')).n, 2);
+    await tick(2);
+    assert.equal((await world.adapter.get('SELECT COUNT(*) AS n FROM tasks WHERE message_id >= 20 AND message_id <= 26')).n, 3);
+    assert.equal((await world.adapter.get("SELECT COUNT(*) AS n FROM import_items WHERE state = 'failed'")).n, 1);
 
     await world.adapter.run('DROP TRIGGER fail_import_task');
     const retried = await press(world, `ad:import:retry:${batchId}`);
     assert.equal(retried.answer, 'Retried 1 rows.');
-    const second = await press(world, `ad:import:apply:${batchId}`);
-    assert.match(second.text, /Applied: 7/);
-    assert.match(second.text, /Pending: 0/);
+    await tick(3);
+    await tick(4);
+    await tick(5);
     const stored = await world.adapter.all(
       'SELECT message_id FROM tasks WHERE message_id >= 20 AND message_id <= 26 ORDER BY message_id',
     );
@@ -235,6 +254,10 @@ test('Telegram JSON exports import the same logical rows', async () => {
     assert.match(dry.text, /service 1/);
     assert.match(dry.text, /edited 1/);
     await press(world, `ad:yes:${tokenFrom(dry.params)}`);
+    await runCron(null, world.adapter, {
+      telegram: fakeTelegram(), adminIds: [ADMIN_ID], superAdminId: SUPER_ID,
+      now: telegramDate('2026-06-20', '12:01:00'), sleep: async () => {}, deletedCheck: false,
+    });
     assert.equal((await world.adapter.get('SELECT COUNT(*) AS n FROM tasks WHERE message_id = 30')).n, 1);
     assert.equal((await world.adapter.get('SELECT COUNT(*) AS n FROM tasks WHERE message_id = 32')).n, 0);
   } finally {
@@ -295,6 +318,195 @@ test('import screens say schema update pending when the tables are absent', asyn
     await press(world, 'ad:import:new');
     const result = await sendImportDocument(world, `${HEADER}\n,50,2026-06-01T09:00:00,101,900,task,,https://x.com/setter/status/50`);
     assert.match(result.text, /needs the 0005 schema update/);
+  } finally {
+    world.close();
+  }
+});
+
+test('auto-continue finishes over several cron ticks and sends one finish message', async () => {
+  const world = await importWorld();
+  try {
+    await press(world, 'ad:import:new');
+    const rows = [HEADER];
+    for (let id = 200; id < 207; id += 1) {
+      rows.push(`,${id},2026-06-01T09:00:00,101,900,task,,https://x.com/setter/status/${id}`);
+    }
+    const dry = await sendImportDocument(world, rows.join('\n'));
+    const batchId = batchFrom(dry.text);
+    await press(world, `ad:yes:${tokenFrom(dry.params)}`);
+
+    const tick = (minute) => runCron(null, world.adapter, {
+      telegram: fakeTelegram(), adminIds: [ADMIN_ID], superAdminId: SUPER_ID,
+      now: telegramDate('2026-06-20', `12:${String(minute).padStart(2, '0')}:00`),
+      sleep: async () => {}, deletedCheck: false,
+    });
+    await tick(1);
+    await tick(2);
+    await tick(3);
+    await tick(4);
+    assert.equal((await world.adapter.get('SELECT COUNT(*) AS n FROM tasks WHERE message_id >= 200 AND message_id <= 206')).n, 7);
+    assert.equal((await world.adapter.get('SELECT status FROM import_batches WHERE id = ?', [batchId])).status, 'applied');
+    const finished = await world.adapter.get(
+      'SELECT params_json FROM outbox WHERE dedupe_key = ?', [`import-finished:${batchId}`],
+    );
+    assert.ok(finished);
+    assert.match(JSON.parse(finished.params_json).text, /Import .* finished. Applied 7/);
+
+    await tick(5);
+    assert.equal((await world.adapter.get(
+      'SELECT COUNT(*) AS n FROM outbox WHERE dedupe_key = ?', [`import-finished:${batchId}`],
+    )).n, 1, 'finished message is queued once');
+  } finally {
+    world.close();
+  }
+});
+
+test('overlapping ticks cannot apply the same batch at once', async () => {
+  const world = await importWorld();
+  try {
+    await press(world, 'ad:import:new');
+    const rows = [HEADER];
+    for (let id = 210; id < 216; id += 1) {
+      rows.push(`,${id},2026-06-01T09:00:00,101,900,task,,https://x.com/setter/status/${id}`);
+    }
+    const dry = await sendImportDocument(world, rows.join('\n'));
+    const batchId = batchFrom(dry.text);
+    await press(world, `ad:yes:${tokenFrom(dry.params)}`);
+
+    const first = await claimImportBatch(world.adapter, { id: batchId, now: NOW, leaseSeconds: 90 });
+    const second = await claimImportBatch(world.adapter, { id: batchId, now: NOW, leaseSeconds: 90 });
+    assert.ok(first);
+    assert.equal(second, null);
+    const busy = await continueImportWork(world.adapter, { now: NOW + 10, superAdminId: SUPER_ID });
+    assert.equal((await world.adapter.get('SELECT COUNT(*) AS n FROM tasks WHERE message_id >= 210 AND message_id <= 215')).n, 0);
+    assert.equal(busy.processed, null);
+    const afterLease = await continueImportWork(world.adapter, { now: NOW + 100, superAdminId: SUPER_ID });
+    assert.ok(afterLease.processed);
+    assert.equal((await world.adapter.get('SELECT COUNT(*) AS n FROM tasks WHERE message_id >= 210 AND message_id <= 215')).n, 2);
+  } finally {
+    world.close();
+  }
+});
+
+test('a crash leaves a lease and the next tick resumes after it expires', async () => {
+  const world = await importWorld();
+  try {
+    await press(world, 'ad:import:new');
+    const rows = [HEADER];
+    for (let id = 220; id < 226; id += 1) {
+      rows.push(`,${id},2026-06-01T09:00:00,101,900,task,,https://x.com/setter/status/${id}`);
+    }
+    const dry = await sendImportDocument(world, rows.join('\n'));
+    const batchId = batchFrom(dry.text);
+    await press(world, `ad:yes:${tokenFrom(dry.params)}`);
+
+    await claimImportBatch(world.adapter, { id: batchId, now: NOW, leaseSeconds: 90 });
+    const beforeExpiry = await continueImportWork(world.adapter, { now: NOW + 20, superAdminId: SUPER_ID });
+    assert.equal(beforeExpiry.processed, null);
+    assert.equal((await world.adapter.get('SELECT COUNT(*) AS n FROM tasks WHERE message_id >= 220 AND message_id <= 225')).n, 0);
+    const afterExpiry = await continueImportWork(world.adapter, { now: NOW + 100, superAdminId: SUPER_ID });
+    assert.ok(afterExpiry.processed);
+    assert.equal((await world.adapter.get('SELECT COUNT(*) AS n FROM tasks WHERE message_id >= 220 AND message_id <= 225')).n, 2);
+  } finally {
+    world.close();
+  }
+});
+
+test('undo runs automatically over ticks and removes the imported rows', async () => {
+  const world = await importWorld();
+  try {
+    await press(world, 'ad:import:new');
+    const rows = [HEADER];
+    for (let id = 230; id < 234; id += 1) {
+      rows.push(`,${id},2026-06-01T09:00:00,101,900,task,,https://x.com/setter/status/${id}`);
+    }
+    const dry = await sendImportDocument(world, rows.join('\n'));
+    const batchId = batchFrom(dry.text);
+    await press(world, `ad:yes:${tokenFrom(dry.params)}`);
+    for (const minute of [1, 2]) {
+      await runCron(null, world.adapter, {
+        telegram: fakeTelegram(), adminIds: [ADMIN_ID], superAdminId: SUPER_ID,
+        now: telegramDate('2026-06-20', `12:0${minute}:00`), sleep: async () => {}, deletedCheck: false,
+      });
+    }
+    assert.equal((await world.adapter.get('SELECT COUNT(*) AS n FROM tasks WHERE message_id >= 230 AND message_id <= 233')).n, 4);
+
+    const prompt = await press(world, `ad:import:undo:${batchId}`);
+    const started = await press(world, `ad:yes:${tokenFrom(prompt.params)}`);
+    assert.match(started.text, /Undo is running/);
+    await runCron(null, world.adapter, {
+      telegram: fakeTelegram(), adminIds: [ADMIN_ID], superAdminId: SUPER_ID,
+      now: telegramDate('2026-06-20', '12:03:00'), sleep: async () => {}, deletedCheck: false,
+    });
+    assert.equal((await world.adapter.get('SELECT COUNT(*) AS n FROM tasks WHERE message_id >= 230 AND message_id <= 233')).n, 0);
+    assert.equal((await world.adapter.get('SELECT status FROM import_batches WHERE id = ?', [batchId])).status, 'undone');
+  } finally {
+    world.close();
+  }
+});
+
+test('one auto-apply tick stays inside the D1 query budget', async () => {
+  const world = await importWorld();
+  try {
+    const rows = [HEADER];
+    for (let id = 300; id < 306; id += 1) {
+      rows.push(`,${id},2026-06-01T09:00:00,101,900,task,,https://x.com/setter/status/${id}`);
+    }
+    const parsed = parseRows(rows.join('\n'), { defaultChatId: CHAT });
+    const plan = await planImport(world.adapter, { items: parsed.items, defaultChatId: CHAT });
+    const made = await createImportBatch(world.adapter, {
+      source: 'csv', createdBy: SUPER_ID, now: NOW, items: plan.items, counts: plan.counts,
+    });
+    await startImportBatch(world.adapter, { id: made.id });
+    const base = world.adapter;
+    let calls = 0;
+    const counting = {
+      all: async (...args) => { calls += 1; return base.all(...args); },
+      get: async (...args) => { calls += 1; return base.get(...args); },
+      run: async (...args) => { calls += 1; return base.run(...args); },
+    };
+    const result = await continueImportWork(counting, { now: NOW, superAdminId: null });
+    assert.ok(result.processed);
+    assert.equal(result.processed.applied, 2);
+    assert.ok(calls <= 45, `one tick used ${calls} DB calls`);
+  } finally {
+    world.close();
+  }
+});
+
+test('manual Continue, pause and cancel stop automatic work', async () => {
+  const world = await importWorld();
+  try {
+    await press(world, 'ad:import:new');
+    const rows = [HEADER];
+    for (let id = 310; id < 316; id += 1) {
+      rows.push(`,${id},2026-06-01T09:00:00,101,900,task,,https://x.com/setter/status/${id}`);
+    }
+    const dry = await sendImportDocument(world, rows.join('\n'));
+    const batchId = batchFrom(dry.text);
+    await press(world, `ad:yes:${tokenFrom(dry.params)}`);
+
+    const manual = await press(world, `ad:import:apply:${batchId}`);
+    assert.match(manual.text, /Applied: 2/);
+    assert.equal((await world.adapter.get('SELECT COUNT(*) AS n FROM tasks WHERE message_id >= 310 AND message_id <= 315')).n, 2);
+
+    const paused = await press(world, `ad:import:pause:${batchId}`);
+    assert.equal(paused.answer, 'Paused.');
+    assert.equal((await world.adapter.get('SELECT status FROM import_batches WHERE id = ?', [batchId])).status, 'paused');
+    await runCron(null, world.adapter, {
+      telegram: fakeTelegram(), adminIds: [ADMIN_ID], superAdminId: SUPER_ID,
+      now: telegramDate('2026-06-20', '12:01:00'), sleep: async () => {}, deletedCheck: false,
+    });
+    assert.equal((await world.adapter.get('SELECT COUNT(*) AS n FROM tasks WHERE message_id >= 310 AND message_id <= 315')).n, 2);
+
+    const cancelled = await press(world, `ad:import:cancel:${batchId}`);
+    assert.equal(cancelled.answer, 'Cancelled.');
+    assert.equal((await world.adapter.get('SELECT status FROM import_batches WHERE id = ?', [batchId])).status, 'cancelled');
+    await runCron(null, world.adapter, {
+      telegram: fakeTelegram(), adminIds: [ADMIN_ID], superAdminId: SUPER_ID,
+      now: telegramDate('2026-06-20', '12:02:00'), sleep: async () => {}, deletedCheck: false,
+    });
+    assert.equal((await world.adapter.get('SELECT COUNT(*) AS n FROM tasks WHERE message_id >= 310 AND message_id <= 315')).n, 2);
   } finally {
     world.close();
   }

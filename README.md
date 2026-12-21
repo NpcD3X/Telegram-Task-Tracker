@@ -374,9 +374,11 @@ typing commands:
   contributions for the current month, paginated. **Export members CSV** is
   confirmed and sent only to the super admin's private chat; it contains personal
   data. **Import** accepts Telegram Desktop JSON, CSV or pasted rows, shows a dry
-  run, asks for confirmation, applies in small resumable chunks, retries failed rows
-  and can be undone by import id. Files over 20 MB and imports over 500 rows are
-  refused; XLSX is not supported and needs no dependency.
+  run, asks for confirmation, then applies in small chunks from the every-minute
+  cron (3 rows per tick) until done, retries failed rows and can be undone by
+  import id. Apply starts a lease, Pause/Cancel stop it, and Continue now remains a
+  manual fallback. Files over 20 MB and imports over 500 rows are refused. XLSX is not supported and needs no
+  dependency.
 
 Every screen has a Back button. The menu only reads; it changes nothing by itself.
 Non-admins still get the normal `/start` score.

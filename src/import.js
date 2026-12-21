@@ -5,10 +5,15 @@
 
 import { extractLinks } from './links.js';
 import { storeReply, storeTask } from './store.js';
+import { enqueueOutbox } from './outbox.js';
 
 export const IMPORT_MAX_BYTES = 20 * 1024 * 1024;
 export const IMPORT_ITEM_CAP = 500;
-const APPLY_CHUNK = 5;
+// Measured in tests: 22 D1 calls for a two-task chunk with one link each.
+// The worst case is about 8 calls for one one-link task and 6 for a reply, so
+// two items leave margin under the 50-query limit after the cron outbox drain
+// and the batch bookkeeping around them.
+export const APPLY_CHUNK = 2;
 const UNDO_CHUNK = 10;
 
 export function newBatchId() {
@@ -475,6 +480,76 @@ export async function listImportBatches(db, { limit = 5 } = {}) {
   }
 }
 
+/** Claim a running/undoing batch for one tick. CAS on the counts string. */
+export async function claimImportBatch(db, { id, now, leaseSeconds = 90 }) {
+  const batch = await getImportBatch(db, id);
+  if (!batch) return null;
+  if (!['running', 'undoing'].includes(batch.status)) return null;
+  let counts;
+  try {
+    counts = JSON.parse(batch.counts ?? '{}');
+  } catch {
+    counts = {};
+  }
+  if (Number(counts.lease_until ?? 0) > Number(now)) return null;
+  const next = { ...counts, lease_until: Number(now) + Math.max(30, Number(leaseSeconds) || 90) };
+  try {
+    const result = await db.run(
+      `UPDATE import_batches SET counts = ?
+       WHERE id = ? AND status = ? AND counts = ?`,
+      [JSON.stringify(next), String(id), batch.status, batch.counts],
+    );
+    if (Number(result?.changes ?? 0) !== 1) return null;
+    return { ...batch, counts: JSON.stringify(next) };
+  } catch {
+    return null;
+  }
+}
+
+async function setBatchState(db, id, status, extra = {}) {
+  const batch = await getImportBatch(db, id);
+  if (!batch) return { ok: false, error: 'not_found' };
+  let counts;
+  try {
+    counts = JSON.parse(batch.counts ?? '{}');
+  } catch {
+    counts = {};
+  }
+  const next = { ...counts, ...extra, lease_until: 0 };
+  try {
+    await db.run(
+      'UPDATE import_batches SET status = ?, counts = ? WHERE id = ?',
+      [status, JSON.stringify(next), String(id)],
+    );
+    return { ok: true, batch: await getImportBatch(db, id) };
+  } catch {
+    return { ok: false, error: 'schema' };
+  }
+}
+
+/** Apply marks a batch running; the cron tick continues it. */
+export async function startImportBatch(db, { id }) {
+  const batch = await getImportBatch(db, id);
+  if (!batch) return { ok: false, error: 'not_found' };
+  if (['applied', 'undone'].includes(batch.status)) return { ok: false, error: 'finished' };
+  return setBatchState(db, id, 'running', { finished_sent: false });
+}
+
+export async function startImportUndo(db, { id }) {
+  const batch = await getImportBatch(db, id);
+  if (!batch) return { ok: false, error: 'not_found' };
+  if (batch.status === 'undone') return { ok: false, error: 'finished' };
+  return setBatchState(db, id, 'undoing', { finished_sent: false });
+}
+
+export async function pauseImportBatch(db, { id }) {
+  return setBatchState(db, id, 'paused');
+}
+
+export async function cancelImportBatch(db, { id }) {
+  return setBatchState(db, id, 'cancelled');
+}
+
 /** Apply the next small chunk. Idempotent: applied items are skipped. */
 export async function applyImportChunk(db, { id, now, limit = APPLY_CHUNK }) {
   const batch = await getImportBatch(db, id);
@@ -585,9 +660,10 @@ export async function applyImportChunk(db, { id, now, limit = APPLY_CHUNK }) {
     counts.duplicate = Number(states.duplicate ?? 0);
     counts.invalid = Number(states.invalid ?? 0);
     counts.skipped = Number(states.skipped ?? 0);
+    counts.lease_until = 0;
     await db.run(
       `UPDATE import_batches SET status = ?, counts = ? WHERE id = ?`,
-      [remaining === 0 ? 'applied' : 'applying', JSON.stringify(counts), String(id)],
+      [remaining === 0 ? 'applied' : 'running', JSON.stringify(counts), String(id)],
     );
   } catch {
     // Counts are informational; the item states are the source of truth.
@@ -600,10 +676,23 @@ export async function applyImportChunk(db, { id, now, limit = APPLY_CHUNK }) {
 
 /** Put failed rows back in the pending queue so the owner can retry them. */
 export async function retryImportFailed(db, { id }) {
+  const batch = await getImportBatch(db, id);
+  if (!batch) return { ok: false, error: 'not_found' };
+  let counts;
+  try {
+    counts = JSON.parse(batch.counts ?? '{}');
+  } catch {
+    counts = {};
+  }
+  counts.lease_until = 0;
   try {
     const result = await db.run(
       "UPDATE import_items SET state = 'pending', error = NULL WHERE batch_id = ? AND state = 'failed'",
       [String(id)],
+    );
+    await db.run(
+      "UPDATE import_batches SET status = 'running', counts = ? WHERE id = ?",
+      [JSON.stringify(counts), String(id)],
     );
     return { ok: true, retried: Number(result?.changes ?? 0) };
   } catch {
@@ -656,9 +745,13 @@ export async function undoImportChunk(db, { id, now, limit = UNDO_CHUNK }) {
   const states = await importStateCounts(db, id) ?? {};
   const remaining = Number(states.applied ?? 0);
   try {
+    const counts = JSON.parse(batch.counts ?? '{}');
+    counts.undone = Number(states.undone ?? 0);
+    counts.applied = remaining;
+    counts.lease_until = 0;
     await db.run(
-      'UPDATE import_batches SET status = ? WHERE id = ?',
-      [remaining === 0 ? 'undone' : 'undoing', String(id)],
+      'UPDATE import_batches SET status = ?, counts = ? WHERE id = ?',
+      [remaining === 0 ? 'undone' : 'undoing', JSON.stringify(counts), String(id)],
     );
   } catch {
     // Status is informational.
@@ -666,4 +759,103 @@ export async function undoImportChunk(db, { id, now, limit = UNDO_CHUNK }) {
   return {
     ok: true, removed, remaining, states, batch: await getImportBatch(db, id),
   };
+}
+
+/** Send one finished message per batch, after apply or undo reaches the end. */
+export async function notifyFinishedImports(db, { now, superAdminId = null }) {
+  if (!superAdminId) return 0;
+  let rows;
+  try {
+    rows = await db.all(
+      `SELECT * FROM import_batches WHERE status IN ('applied', 'undone')
+       ORDER BY created_at, id LIMIT 20`,
+    );
+  } catch {
+    return 0;
+  }
+  let notified = 0;
+  for (const batch of rows) {
+    let counts;
+    try {
+      counts = JSON.parse(batch.counts ?? '{}');
+    } catch {
+      counts = {};
+    }
+    if (counts.finished_sent) continue;
+    const states = await importStateCounts(db, batch.id) ?? {};
+    const text = batch.status === 'applied'
+      ? `Import ${batch.id} finished. Applied ${Number(states.applied ?? 0)}, failed ${Number(states.failed ?? 0)}, duplicate ${Number(states.duplicate ?? 0)}, invalid ${Number(states.invalid ?? 0)}, skipped ${Number(states.skipped ?? 0)}.`
+      : `Import ${batch.id} undo finished. Undone ${Number(states.undone ?? 0)}; still applied ${Number(states.applied ?? 0)}.`;
+    await enqueueOutbox(db, {
+      method: 'sendMessage',
+      params: { chat_id: Number(superAdminId), text },
+      dedupeKey: `import-finished:${batch.id}`,
+      sendAfter: now,
+      now,
+    });
+    counts.finished_sent = true;
+    try {
+      await db.run(
+        'UPDATE import_batches SET counts = ? WHERE id = ? AND counts = ?',
+        [JSON.stringify(counts), batch.id, batch.counts],
+      );
+    } catch {
+      // The outbox dedupe key still makes the message one row.
+    }
+    notified += 1;
+  }
+  return notified;
+}
+
+/** Manual fallback: claim one batch and apply or undo exactly one chunk. */
+export async function runImportChunk(db, {
+  id, now, kind = 'apply', superAdminId = null, leaseSeconds = 90,
+}) {
+  const batch = await getImportBatch(db, id);
+  if (!batch) return { ok: false, error: 'not_found' };
+  if (kind === 'undo' && batch.status !== 'undoing') {
+    const started = await startImportUndo(db, { id });
+    if (!started.ok) return started;
+  }
+  if (kind === 'apply' && batch.status !== 'running') {
+    const started = await startImportBatch(db, { id });
+    if (!started.ok) return started;
+  }
+  const claimed = await claimImportBatch(db, { id, now, leaseSeconds });
+  if (!claimed) return { ok: true, busy: true, batch: await getImportBatch(db, id) };
+  const result = kind === 'undo'
+    ? await undoImportChunk(db, { id, now })
+    : await applyImportChunk(db, { id, now });
+  await notifyFinishedImports(db, { now, superAdminId });
+  return { ...result, busy: false };
+}
+
+/** Cron entry: one chunk for one claimed running/undoing batch per tick. */
+export async function continueImportWork(db, {
+  now, superAdminId = null, leaseSeconds = 90,
+}) {
+  let rows;
+  try {
+    rows = await db.all(
+      `SELECT id, status FROM import_batches
+       WHERE status IN ('running', 'undoing')
+       ORDER BY created_at, id LIMIT 5`,
+    );
+  } catch {
+    return { processed: null, notified: 0 };
+  }
+  let processed = null;
+  for (const row of rows) {
+    const claimed = await claimImportBatch(db, {
+      id: row.id, now, leaseSeconds,
+    });
+    if (!claimed) continue;
+    processed = row.status === 'undoing'
+      ? await undoImportChunk(db, { id: row.id, now })
+      : await applyImportChunk(db, { id: row.id, now });
+    processed.kind = row.status === 'undoing' ? 'undo' : 'apply';
+    break;
+  }
+  const notified = await notifyFinishedImports(db, { now, superAdminId });
+  return { processed, notified };
 }
