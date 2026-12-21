@@ -16,6 +16,8 @@ import {
 import { purgeOldData } from './store.js';
 import { queueDailyTaskReceipt } from './receipts.js';
 import { runDeletedCheck } from './probe.js';
+import { logActivity, pruneActivity } from './admin.js';
+import { readSettings } from './settings.js';
 import { addDays, utcDay } from './scoring.js';
 import { escapeHtml } from './telegram.js';
 
@@ -53,12 +55,33 @@ async function digest(db, adminIds, now, { telegram = null, sleep = null, delete
     now,
   });
   await setState(db, 'last_digest_at', now);
+  await logActivity(db, {
+    ts: now,
+    kind: 'system',
+    action: 'daily_digest',
+    outcome: 'replied',
+    reason: `${rows.length} armies`,
+  });
   // Ask Telegram whether yesterday's tasks still exist. A failure here never stops the digest.
   if (deletedCheck && telegram?.call) {
     try {
-      await runDeletedCheck(db, telegram, { adminIds, now, sleep });
+      const result = await runDeletedCheck(db, telegram, { adminIds, now, sleep });
+      await logActivity(db, {
+        ts: now,
+        kind: 'system',
+        action: 'deleted_check',
+        outcome: 'replied',
+        reason: `checked ${result.checked}, missing ${result.missing.length}`,
+      });
     } catch {
       // The count message above is already queued.
+      await logActivity(db, {
+        ts: now,
+        kind: 'system',
+        action: 'deleted_check',
+        outcome: 'error',
+        reason: 'deleted_check_failed',
+      });
     }
   }
 }
@@ -154,8 +177,24 @@ export async function runCron(controller, db, {
   if (weekday === 1 && hour === 0 && minute === 30) {
     await weeklyBackup(db, adminIds, seconds);
   }
+  let pruned = 0;
   if (hour === 3 && minute === 0) {
     await purgeOldData(db, { now: seconds });
+    // Bounded: at most five batches of 200 per daily run, never one unbounded delete.
+    const settings = await readSettings(db).catch(() => null);
+    const days = Math.max(1, Number(settings?.log_retention_days ?? 30) || 30);
+    for (let batch = 0; batch < 5; batch += 1) {
+      const removed = await pruneActivity(db, { now: seconds, days, limit: 200 });
+      pruned += removed;
+      if (removed < 200) break;
+    }
+    await logActivity(db, {
+      ts: seconds,
+      kind: 'system',
+      action: 'prune_activity',
+      outcome: 'replied',
+      reason: `${pruned} rows`,
+    });
   }
 
   const drained = await drainOutbox(db, {
@@ -171,6 +210,7 @@ export async function runCron(controller, db, {
     receipt: hour === 18 && minute === 0,
     backup: weekday === 1 && hour === 0 && minute === 30,
     purge: hour === 3 && minute === 0,
+    pruned,
     drained,
   };
 }

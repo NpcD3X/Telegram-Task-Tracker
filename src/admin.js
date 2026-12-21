@@ -562,6 +562,140 @@ trial_mode: ${settings?.trial_mode ? 'on' : 'off'}</pre>`,
   return lines.join('\n');
 }
 
+// ---------------------------------------------------------------------------
+// Activity log views (super admin only; the UI enforces that).
+// ---------------------------------------------------------------------------
+
+const LOG_FILTERS = {
+  all: '',
+  members: "WHERE kind LIKE 'member%'",
+  admins: "WHERE kind LIKE 'admin%'",
+  denied: "WHERE outcome = 'denied'",
+  silenced: "WHERE outcome = 'silent'",
+};
+
+export function logFilterLabel(filter) {
+  return Object.prototype.hasOwnProperty.call(LOG_FILTERS, filter) ? filter : 'all';
+}
+
+function logTime(value) {
+  const seconds = Number(value ?? 0);
+  if (!seconds) return 'never';
+  return new Date(seconds * 1000).toISOString().slice(5, 16).replace('T', ' ');
+}
+
+/** One page of activity. Ids, role, action, outcome and reason only. */
+export async function activityView(db, {
+  filter = 'all', page = 1, pageSize = 10,
+} = {}) {
+  const selected = logFilterLabel(filter);
+  const where = LOG_FILTERS[selected];
+  const size = Math.max(1, Math.min(12, Number(pageSize) || 10));
+  try {
+    const count = await db.get(`SELECT COUNT(*) AS n FROM activity_log ${where}`);
+    const total = Number(count?.n ?? 0);
+    const pages = Math.max(1, Math.ceil(total / size));
+    const current = Math.min(Math.max(1, Number(page) || 1), pages);
+    const rows = await db.all(
+      `SELECT ts, actor_id, actor_role, kind, action, outcome, reason
+       FROM activity_log ${where}
+       ORDER BY id DESC LIMIT ? OFFSET ?`,
+      [size, (current - 1) * size],
+    );
+    const lines = [`<b>Activity log — ${escapeText(selected)}</b>`];
+    if (rows.length === 0) {
+      lines.push('No entries.');
+    } else {
+      const table = rows.map((row) => [
+        logTime(row.ts),
+        `${row.actor_role ?? '?'} ${row.actor_id ?? '?'}`,
+        row.kind,
+        row.action ?? '',
+        row.outcome,
+        row.reason ?? '',
+      ].join(' · '));
+      lines.push(`<pre>${escapeText(table.join('\n'))}</pre>`);
+    }
+    lines.push(`Page ${current}/${pages} · ${total} entries`);
+    return {
+      ok: true, filter: selected, page: current, pages, total, text: lines.join('\n'),
+    };
+  } catch {
+    return {
+      ok: false, filter: selected, page: 1, pages: 1, total: 0, text: SCHEMA_PENDING,
+    };
+  }
+}
+
+/** First seen, last seen and outcome counts for one actor. */
+export async function activityUserView(db, { userId } = {}) {
+  const id = parseAdminId(userId);
+  if (!id) return { ok: false, text: 'Use a positive Telegram user id.' };
+  try {
+    const totals = await db.get(
+      `SELECT MIN(ts) AS first_ts, MAX(ts) AS last_ts, COUNT(*) AS total,
+              SUM(CASE WHEN outcome = 'silent' THEN 1 ELSE 0 END) AS silent,
+              SUM(CASE WHEN outcome = 'replied' THEN 1 ELSE 0 END) AS replied,
+              SUM(CASE WHEN outcome = 'denied' THEN 1 ELSE 0 END) AS denied,
+              SUM(CASE WHEN outcome = 'throttled' THEN 1 ELSE 0 END) AS throttled
+       FROM activity_log WHERE actor_id = ?`,
+      [id],
+    );
+    if (!totals || Number(totals.total ?? 0) === 0) {
+      return { ok: true, text: `No activity for user ${id}.` };
+    }
+    const last = await db.get(
+      `SELECT ts, actor_role, action, outcome, reason FROM activity_log
+       WHERE actor_id = ? ORDER BY id DESC LIMIT 1`,
+      [id],
+    );
+    return {
+      ok: true,
+      text: `<b>Activity for user ${id}</b>
+<pre>First seen: ${logTime(totals.first_ts)}
+Last seen: ${logTime(totals.last_ts)}
+Entries: ${Number(totals.total ?? 0)}
+Replied: ${Number(totals.replied ?? 0)}
+Silent: ${Number(totals.silent ?? 0)}
+Denied: ${Number(totals.denied ?? 0)}
+Throttled: ${Number(totals.throttled ?? 0)}
+Last: ${escapeText(last?.actor_role ?? '?')} ${escapeText(last?.action ?? '')} ${escapeText(last?.outcome ?? '')} ${escapeText(last?.reason ?? '')}</pre>`,
+    };
+  } catch {
+    return { ok: false, text: SCHEMA_PENDING };
+  }
+}
+
+/** Last seven days: commands per day, unique users, silenced vs replied. */
+export async function activitySummary(db, {
+  now = Math.floor(Date.now() / 1000), days = 7,
+} = {}) {
+  const span = Math.max(1, Math.min(30, Number(days) || 7));
+  const since = Number(now) - span * 86400;
+  try {
+    const rows = await db.all(
+      `SELECT date(ts, 'unixepoch') AS day,
+              COUNT(*) AS total,
+              COUNT(DISTINCT actor_id) AS users,
+              SUM(CASE WHEN outcome = 'silent' THEN 1 ELSE 0 END) AS silent,
+              SUM(CASE WHEN outcome = 'replied' THEN 1 ELSE 0 END) AS replied,
+              SUM(CASE WHEN outcome = 'denied' THEN 1 ELSE 0 END) AS denied,
+              SUM(CASE WHEN outcome = 'throttled' THEN 1 ELSE 0 END) AS throttled
+       FROM activity_log WHERE ts >= ?
+       GROUP BY day ORDER BY day DESC`,
+      [since],
+    );
+    if (!rows.length) return { ok: true, text: 'No activity in the last 7 days.' };
+    const lines = rows.map((row) => {
+      const total = Number(row.total ?? 0);
+      return `${row.day}: ${total} events, ${Number(row.users ?? 0)} users, replied ${Number(row.replied ?? 0)}, silent ${Number(row.silent ?? 0)}, denied ${Number(row.denied ?? 0)}, throttled ${Number(row.throttled ?? 0)}`;
+    });
+    return { ok: true, text: `<b>Activity, last ${span} days</b>\n<pre>${escapeText(lines.join('\n'))}</pre>` };
+  } catch {
+    return { ok: false, text: SCHEMA_PENDING };
+  }
+}
+
 /** Bounded prune: at most `limit` rows per daily job, never an unbounded delete. */
 export async function pruneActivity(db, { now, days = 30, limit = 200 } = {}) {
   const cutoff = Number(now ?? Math.floor(Date.now() / 1000))

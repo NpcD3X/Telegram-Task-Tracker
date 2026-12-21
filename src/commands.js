@@ -67,12 +67,16 @@ import {
   ALL_PERMISSIONS,
   PERMISSIONS,
   SCHEMA_PENDING,
+  activitySummary,
+  activityUserView,
+  activityView,
   addAdmin,
   adminRecord,
   diagnosticsText,
   gateFor,
   hasPermission,
   listAdmins,
+  logActivity,
   newConfirm,
   normalizePermissions,
   readSwitches,
@@ -1443,7 +1447,9 @@ function adminHelp() {
 /uncomplete @user|id &lt;task-link&gt; [reason]
 /duplicates   /override &lt;reply-link&gt; [reason]
 /unrecognised   /unclassified
-/admin   admin management menu (sync, diagnostics, switches, panic, admins)
+/admin   admin management menu (sync, diagnostics, switches, panic, admins, logs)
+/admin logs [all|members|admins|denied|silenced] [page]
+/admin logs user &lt;id&gt;   /admin usage
 /report [range]   /settings   /status   /backup   /retryfailed
 /setchat &lt;supergroup-id&gt;
 /topics   /maptopic &lt;topic&gt; &lt;Army&gt;   /setters
@@ -1501,6 +1507,7 @@ function adminHomeScreen(record, ctx, settings) {
     ]);
   }
   if (record.role === 'super_admin') {
+    rows.push([{ text: 'Logs', callback_data: 'ad:logs' }]);
     rows.push([{ text: 'Admins', callback_data: 'ad:admins' }]);
   }
   rows.push([{ text: 'Main menu', callback_data: 'k:h' }]);
@@ -1660,6 +1667,59 @@ Each change asks for confirmation.`,
   });
 }
 
+async function sendLogs(db, chatId, record, ctx, filter, page, dedupeKey) {
+  if (record.role !== 'super_admin') {
+    await send(db, {
+      chatId, text: 'Only the super admin can read the activity log.', dedupeKey, now: ctx.now,
+    });
+    return;
+  }
+  const view = await activityView(db, { filter, page, pageSize: 10 });
+  const rows = [
+    [
+      { text: 'Members', callback_data: 'ad:logs:members:1' },
+      { text: 'Admins', callback_data: 'ad:logs:admins:1' },
+    ],
+    [
+      { text: 'Denied', callback_data: 'ad:logs:denied:1' },
+      { text: 'Silenced', callback_data: 'ad:logs:silenced:1' },
+    ],
+    [{ text: 'All', callback_data: 'ad:logs:all:1' }],
+    [{ text: 'Usage, last 7 days', callback_data: 'ad:usage' }],
+  ];
+  const nav = [];
+  if (view.pages > 1) {
+    if (view.page > 1) nav.push({ text: 'Prev', callback_data: `ad:logs:${view.filter}:${view.page - 1}` });
+    if (view.page < view.pages) nav.push({ text: 'Next', callback_data: `ad:logs:${view.filter}:${view.page + 1}` });
+  }
+  if (nav.length) rows.push(nav);
+  rows.push([{ text: 'Back', callback_data: 'ad:home' }]);
+  await send(db, {
+    chatId,
+    text: `${view.text}\nPer-user first/last seen: /admin logs user &lt;id&gt;.`,
+    keyboard: rows,
+    dedupeKey,
+    now: ctx.now,
+  });
+}
+
+async function sendUsage(db, chatId, record, ctx, dedupeKey) {
+  if (record.role !== 'super_admin') {
+    await send(db, {
+      chatId, text: 'Only the super admin can read the activity log.', dedupeKey, now: ctx.now,
+    });
+    return;
+  }
+  const summary = await activitySummary(db, { now: ctx.now });
+  await send(db, {
+    chatId,
+    text: summary.text,
+    keyboard: [[{ text: 'Back to logs', callback_data: 'ad:logs' }]],
+    dedupeKey,
+    now: ctx.now,
+  });
+}
+
 async function toggleAdminPermission(db, chatId, record, ctx, targetId, permission, dedupeKey) {
   if (record.role !== 'super_admin') {
     await send(db, {
@@ -1789,6 +1849,31 @@ async function adminManagementCommand(db, message, args, ctx, gate) {
         : 'Restore replies? The member and admin switches will be turned off.',
       action, record, ctx, dedupe(`:${action}`),
     );
+    return;
+  }
+  if (action === 'logs') {
+    if (record.role !== 'super_admin') {
+      await send(db, { chatId, text: 'Only the super admin can read the activity log.', dedupeKey: dedupe(':denied'), now: ctx.now });
+      return;
+    }
+    if (String(args[1] ?? '').toLowerCase() === 'user') {
+      const view = await activityUserView(db, { userId: args[2] });
+      await send(db, {
+        chatId,
+        text: view.text,
+        keyboard: [[{ text: 'Back to logs', callback_data: 'ad:logs' }]],
+        dedupeKey: dedupe(':logs:user'),
+        now: ctx.now,
+      });
+      return;
+    }
+    await sendLogs(
+      db, chatId, record, ctx, args[1] ?? 'all', Number(args[2]) || 1, dedupe(':logs'),
+    );
+    return;
+  }
+  if (action === 'usage') {
+    await sendUsage(db, chatId, record, ctx, dedupe(':usage'));
     return;
   }
   if (action === 'admins' || action === 'list') {
@@ -2107,6 +2192,40 @@ async function handleAdminCallback(db, callback, parts, ctx, gate) {
     await answer('Cancelled.');
     return;
   }
+  if (section === 'logs') {
+    if (record.role !== 'super_admin') {
+      await answer('Not allowed.');
+      return;
+    }
+    await sendLogs(db, chatId, record, ctx, a ?? 'all', Number(b) || 1, dedupe(`logs:${a}:${b}`));
+    await answer(undefined);
+    return;
+  }
+  if (section === 'usage') {
+    if (record.role !== 'super_admin') {
+      await answer('Not allowed.');
+      return;
+    }
+    await sendUsage(db, chatId, record, ctx, dedupe('usage'));
+    await answer(undefined);
+    return;
+  }
+  if (section === 'lu') {
+    if (record.role !== 'super_admin') {
+      await answer('Not allowed.');
+      return;
+    }
+    const view = await activityUserView(db, { userId: a });
+    await send(db, {
+      chatId,
+      text: view.text,
+      keyboard: [[{ text: 'Back to logs', callback_data: 'ad:logs' }]],
+      dedupeKey: dedupe(`lu:${a}`),
+      now: ctx.now,
+    });
+    await answer(undefined);
+    return;
+  }
   if (section === 'admins') {
     await sendAdminList(db, chatId, record, ctx, dedupe('admins'));
     await answer(undefined);
@@ -2321,7 +2440,6 @@ export async function handlePrivateCommand(db, message, ctx) {
   const gate = await gateFor(db, {
     userId: from.id, adminIds: ctx.adminIds, policy: ctx.policy,
   });
-  if (!gate.reply) return true;
   const admin = gate.role === 'admin' || gate.role === 'super_admin';
   const memberCommands = new Set(['start', 'score', 'month', 'myid', 'help', 'outstanding']);
   const adminCommands = new Set([
@@ -2331,17 +2449,50 @@ export async function handlePrivateCommand(db, message, ctx) {
     'report', 'settings', 'status', 'backup', 'retryfailed', 'setchat', 'topics', 'maptopic', 'setters',
     'addtasks', 'checkdeleted',
   ]);
+  const action = `/${parsed.command}`;
+  const baseLog = {
+    ts: ctx.now,
+    actorId: from.id,
+    actorRole: gate.role,
+    action,
+  };
 
-  if (!admin && memberCommands.has(parsed.command)) {
-    if (!(await memberThrottleOk(db, from.id, ctx.now))) {
-      await send(db, {
-        chatId: message.chat.id,
-        text: 'Too many commands. Please wait a minute and try again.',
-        dedupeKey: `throttle:${from.id}:${Math.floor(ctx.now / 60)}`,
-        now: ctx.now,
+  if (!admin && adminCommands.has(parsed.command)) {
+    // A forged or stale admin command is recorded even when replies are off.
+    await logActivity(db, {
+      ...baseLog, kind: 'denied', outcome: 'denied', reason: 'no_permission',
+    });
+    if (!gate.reply) return true;
+  } else {
+    if (!gate.reply) {
+      await logActivity(db, {
+        ...baseLog,
+        kind: admin ? 'admin_command' : 'member_command',
+        outcome: 'silent',
+        reason: gate.reason,
       });
       return true;
     }
+    if (!admin && memberCommands.has(parsed.command)) {
+      if (!(await memberThrottleOk(db, from.id, ctx.now))) {
+        await logActivity(db, {
+          ...baseLog, kind: 'member_command', outcome: 'throttled', reason: 'throttle',
+        });
+        await send(db, {
+          chatId: message.chat.id,
+          text: 'Too many commands. Please wait a minute and try again.',
+          dedupeKey: `throttle:${from.id}:${Math.floor(ctx.now / 60)}`,
+          now: ctx.now,
+        });
+        return true;
+      }
+    }
+    await logActivity(db, {
+      ...baseLog,
+      kind: admin ? 'admin_command' : 'member_command',
+      outcome: 'replied',
+      reason: gate.reason,
+    });
   }
 
   if (admin && (parsed.command === 'start' || parsed.command === 'menu')) {
@@ -2421,13 +2572,31 @@ export async function handleGroupTaskCommand(db, message, ctx) {
   const gate = await gateFor(db, {
     userId: from.id, adminIds: ctx.adminIds, policy: ctx.policy,
   });
-  if (!gate.reply) return true;
+  const baseLog = {
+    ts: ctx.now, actorId: from.id, actorRole: gate.role, action: '/task',
+  };
+  if (!gate.reply) {
+    await logActivity(db, {
+      ...baseLog, kind: gate.role === 'admin' || gate.role === 'super_admin' ? 'admin_command' : 'member_command',
+      outcome: 'silent', reason: gate.reason,
+    });
+    return true;
+  }
   const admin = gate.role === 'admin' || gate.role === 'super_admin';
+  if (message.chat.id !== ctx.supergroupChatId) return false;
   if (!admin) {
     const setter = await db.get('SELECT 1 AS ok FROM setters WHERE user_id = ?', [from.id]);
-    if (!setter) return true;
+    if (!setter) {
+      await logActivity(db, {
+        ...baseLog, kind: 'denied', outcome: 'denied', reason: 'not_setter',
+      });
+      return true;
+    }
   }
-  if (message.chat.id !== ctx.supergroupChatId) return false;
+  await logActivity(db, {
+    ...baseLog, kind: admin ? 'admin_command' : 'member_command',
+    outcome: 'replied', reason: gate.reason,
+  });
 
   const reply = (text) => send(db, {
     chatId: message.chat.id,
@@ -2782,13 +2951,33 @@ export async function handleCallback(db, callback, ctx) {
   const gate = await gateFor(db, {
     userId, adminIds: ctx.adminIds, policy: ctx.policy,
   });
-  if (!gate.reply) return;
+  const [action, ...parts] = data.split(':');
   const admin = gate.role === 'admin' || gate.role === 'super_admin';
+  const adminActions = new Set(['ad', 'k', 's', 'v', 'u', 'o', 'm', 'a', 'x', 'z', 'c', 'n', 'r']);
+  const baseLog = {
+    ts: ctx.now,
+    actorId: userId ?? null,
+    actorRole: gate.role,
+    // A button name, never its argument text.
+    action: data.split(':').slice(0, 2).join(':'),
+  };
+  if (!admin && adminActions.has(action)) {
+    await logActivity(db, {
+      ...baseLog, kind: 'denied', outcome: 'denied', reason: 'no_permission',
+    });
+  } else {
+    await logActivity(db, {
+      ...baseLog,
+      kind: admin ? 'admin_button' : 'member_button',
+      outcome: gate.reply ? 'replied' : 'silent',
+      reason: gate.reason,
+    });
+  }
+  if (!gate.reply) return;
   if (!admin) {
     await answerCallback(db, callback.id, 'Not available.', ctx.now);
     return;
   }
-  const [action, ...parts] = data.split(':');
   const chatId = callback.message?.chat?.id;
 
   if (action === 'ad') {

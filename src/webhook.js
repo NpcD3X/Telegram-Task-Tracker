@@ -18,7 +18,7 @@ import { readSettings } from './settings.js';
 import { appendAudit, displayName } from './scoring.js';
 import { escapeHtml } from './telegram.js';
 import { handlePrivateCommand, handleCallback, handleGroupTaskCommand } from './commands.js';
-import { buildPolicy } from './admin.js';
+import { buildPolicy, logActivity } from './admin.js';
 import { storeReply, storeTask } from './store.js';
 
 export const ANONYMOUS_ADMIN_ID = 1087968824;
@@ -303,6 +303,13 @@ async function saveFailedUpdate(db, raw, errorName, now) {
      VALUES (?, ?, ?)`,
     [raw, now, errorName],
   );
+  await logActivity(db, {
+    ts: now,
+    kind: 'system',
+    action: 'failed_update',
+    outcome: 'error',
+    reason: errorName,
+  });
   return result.lastInsertRowid;
 }
 
