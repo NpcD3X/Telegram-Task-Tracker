@@ -697,6 +697,89 @@ export async function activitySummary(db, {
 }
 
 // ---------------------------------------------------------------------------
+// Silence purge: drop queued direct replies for roles that just became silent.
+// ---------------------------------------------------------------------------
+
+const ALERT_PREFIXES = [
+  'digest:', 'digest-missing:', 'health:', 'anon-warning:',
+  'left-member:', 'failed-update:',
+];
+
+/**
+ * Delete queued-but-unsent direct replies for newly silenced roles.
+ *
+ * Direct replies are private sendMessage rows to those users and callback
+ * answers. Group posts (negative chat ids) and admin alerts (known enqueueAdmin
+ * prefixes) are never touched. The super admin is never in the role id set.
+ */
+export async function purgeSilencedOutbox(db, {
+  members = false, admins = false, superAdminId = null, adminIds = [],
+} = {}) {
+  if (!members && !admins) return 0;
+  const ids = new Set();
+  if (members) {
+    try {
+      const rows = await db.all('SELECT user_id FROM members WHERE user_id IS NOT NULL');
+      for (const row of rows) ids.add(Number(row.user_id));
+    } catch {
+      // No members table: nothing to target.
+    }
+    try {
+      const rows = await db.all('SELECT user_id FROM setters');
+      for (const row of rows) ids.add(Number(row.user_id));
+    } catch {
+      // No setters table: nothing to target.
+    }
+  }
+  if (admins) {
+    for (const id of adminIds ?? []) ids.add(Number(id));
+    try {
+      const rows = await db.all('SELECT user_id FROM admins');
+      for (const row of rows) ids.add(Number(row.user_id));
+    } catch {
+      // No admins table: env admins above are enough.
+    }
+  }
+  if (superAdminId) ids.delete(Number(superAdminId));
+  const targets = new Set(
+    [...ids].filter((id) => Number.isSafeInteger(id) && id > 0),
+  );
+  try {
+    const candidates = await db.all(
+      `SELECT id, method, params_json, dedupe_key FROM outbox
+       WHERE sent_at IS NULL AND method IN ('sendMessage', 'answerCallbackQuery')`,
+    );
+    const remove = [];
+    for (const row of candidates) {
+      if (row.method === 'answerCallbackQuery') {
+        remove.push(row.id);
+        continue;
+      }
+      const key = String(row.dedupe_key ?? '');
+      if (ALERT_PREFIXES.some((prefix) => key.startsWith(prefix))) continue;
+      let chatId = null;
+      try {
+        chatId = Number(JSON.parse(row.params_json)?.chat_id);
+      } catch {
+        chatId = null;
+      }
+      if (Number.isSafeInteger(chatId) && chatId > 0 && targets.has(chatId)) {
+        remove.push(row.id);
+      }
+    }
+    if (remove.length === 0) return 0;
+    const marks = remove.map(() => '?').join(',');
+    const result = await db.run(
+      `DELETE FROM outbox WHERE id IN (${marks})`,
+      remove,
+    );
+    return Number(result?.changes ?? 0);
+  } catch {
+    return 0;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Data checks, failed updates/outbox and the audit viewer.
 // ---------------------------------------------------------------------------
 

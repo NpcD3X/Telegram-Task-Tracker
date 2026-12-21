@@ -82,6 +82,7 @@ import {
   logActivity,
   newConfirm,
   normalizePermissions,
+  purgeSilencedOutbox,
   readSwitches,
   recentUsers,
   removeAdmin,
@@ -1093,6 +1094,7 @@ async function adminStatus(db, message, { now, telegram }) {
     }
   }
   const groupRow = await db.get("SELECT value FROM settings WHERE key = 'supergroup_chat_id'");
+  const settings = await currentSettings(db);
   const topicCount = Number((await db.get('SELECT COUNT(*) AS n FROM army_topics'))?.n ?? 0);
   const armyCount = Number((await db.get('SELECT COUNT(*) AS n FROM armies'))?.n ?? 0);
   const setterCount = Number((await db.get('SELECT COUNT(*) AS n FROM setters'))?.n ?? 0);
@@ -1134,7 +1136,8 @@ Members: ${counts.members}
 Memberships: ${counts.memberships}
 Open failed updates: ${counts.failed_updates}
 Unsent outbox: ${outbox.count}
-Messages in group chat: ${(await currentSettings(db)).chat_messages_enabled ? 'on' : 'OFF (nothing is sent to groups)'}
+Messages in group chat: ${settings.chat_messages_enabled ? 'on' : 'OFF (nothing is sent to groups)'}
+Trial mode: ${settings.trial_mode ? 'TRIAL' : 'off'}
 Group: ${hasGroup ? 'set' : 'NOT set'} · topics ${topicCount}/${armyCount} · setters ${setterCount}
 Webhook: ${escapeHtml(webhook)}
 Database: ${mb.toFixed(1)} MB of 500 MB (${percent.toFixed(1)}%)
@@ -2195,7 +2198,29 @@ async function applyAdminConfirm(db, record, action, ctx, chatId, dedupeKey) {
     const next = action === 'panic'
       ? { silent_members: 'true', silent_admins: 'true', silent_everyone: 'true' }
       : { silent_members: 'false', silent_admins: 'false', silent_everyone: 'false' };
+    const beforeSwitches = readSwitches(before);
     for (const [key, value] of Object.entries(next)) await writeSetting(db, key, value);
+    const afterSwitches = {
+      ...beforeSwitches,
+      members: action === 'panic',
+      admins: action === 'panic',
+      everyone: action === 'panic',
+    };
+    // Panic means "everyone now": purge both roles, even one already silent.
+    const newlyMembers = action === 'panic'
+      || ((afterSwitches.members || afterSwitches.everyone)
+        && !(beforeSwitches.members || beforeSwitches.everyone));
+    const newlyAdmins = action === 'panic'
+      || ((afterSwitches.admins || afterSwitches.everyone)
+        && !(beforeSwitches.admins || beforeSwitches.everyone));
+    if (newlyMembers || newlyAdmins) {
+      await purgeSilencedOutbox(db, {
+        members: newlyMembers,
+        admins: newlyAdmins,
+        superAdminId: ctx.policy?.superAdminId ?? null,
+        adminIds: ctx.adminIds ?? [],
+      });
+    }
     await appendAudit(db, {
       actorUserId: record.userId,
       action: action === 'panic' ? 'panic_silence' : 'restore_replies',
@@ -3261,6 +3286,7 @@ export async function handleCallback(db, callback, ctx) {
       return;
     }
     let previous = null;
+    let beforeSwitches = null;
     try {
       const settings = await currentSettings(db);
       previous = settings[key];
@@ -3268,10 +3294,29 @@ export async function handleCallback(db, callback, ctx) {
         await answerCallback(db, callback.id, 'No change.', ctx.now);
         return;
       }
+      beforeSwitches = readSwitches(settings);
       await writeSetting(db, key, value);
     } catch {
       await answerCallback(db, callback.id, 'Invalid value.', ctx.now);
       return;
+    }
+    if (beforeSwitches && key.startsWith('silent_')) {
+      const afterSwitches = { ...beforeSwitches };
+      if (key === 'silent_members') afterSwitches.members = value === 'true';
+      if (key === 'silent_admins') afterSwitches.admins = value === 'true';
+      if (key === 'silent_everyone') afterSwitches.everyone = value === 'true';
+      const newlyMembers = (afterSwitches.members || afterSwitches.everyone)
+        && !(beforeSwitches.members || beforeSwitches.everyone);
+      const newlyAdmins = (afterSwitches.admins || afterSwitches.everyone)
+        && !(beforeSwitches.admins || beforeSwitches.everyone);
+      if (newlyMembers || newlyAdmins) {
+        await purgeSilencedOutbox(db, {
+          members: newlyMembers,
+          admins: newlyAdmins,
+          superAdminId: ctx.policy?.superAdminId ?? null,
+          adminIds: ctx.adminIds ?? [],
+        });
+      }
     }
     await appendAudit(db, {
       actorUserId: userId, action: 'change_setting', targetType: 'setting',

@@ -50,7 +50,9 @@ async function digest(db, adminIds, now, { telegram = null, sleep = null, delete
   const lines = [];
   if (rows.length === 0) lines.push('No tasks recorded.');
   for (const row of rows) lines.push(`${escapeHtml(row.name)}: ${row.count}`);
-  await enqueueAdminMessages(db, adminIds, `<b>Yesterday — ${escapeHtml(yesterday)}</b>\n<pre>${lines.join('\n')}</pre>`, {
+  const settings = await readSettings(db).catch(() => null);
+  const trial = settings?.trial_mode ? 'TRIAL — ' : '';
+  await enqueueAdminMessages(db, adminIds, `<b>${trial}Yesterday — ${escapeHtml(yesterday)}</b>\n<pre>${lines.join('\n')}</pre>`, {
     dedupePrefix: `digest:${yesterday}:${adminIds.join('-')}`,
     now,
   });
