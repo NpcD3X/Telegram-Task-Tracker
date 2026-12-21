@@ -200,16 +200,17 @@ test('a half-finished import resumes in chunks and retries failed rows', async (
   }
 });
 
-test('a file over 20 MB is refused before download', async () => {
+test('a file over 1 MB is refused before download', async () => {
   const world = await importWorld();
   try {
     await press(world, 'ad:import:new');
     const telegram = fakeTelegram();
     const result = await sendImportDocument(world, 'ignored', {
-      fileSize: 21 * 1024 * 1024,
+      fileSize: 2 * 1024 * 1024,
       telegram,
     });
-    assert.match(result.text, /over the 20 MB import limit/);
+    assert.match(result.text, /over the 1 MB import limit/);
+    assert.match(result.text, /split the export by date range/i);
     assert.equal(telegram.calls.some((call) => call.method === 'download'), false);
     assert.equal((await world.adapter.get('SELECT COUNT(*) AS n FROM import_batches')).n, 0);
   } finally {

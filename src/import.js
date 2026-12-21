@@ -7,7 +7,7 @@ import { extractLinks } from './links.js';
 import { storeReply, storeTask } from './store.js';
 import { enqueueOutbox } from './outbox.js';
 
-export const IMPORT_MAX_BYTES = 20 * 1024 * 1024;
+export const IMPORT_MAX_BYTES = 1 * 1024 * 1024;
 export const IMPORT_ITEM_CAP = 500;
 // Measured in tests: 22 D1 calls for a two-task chunk with one link each.
 // The worst case is about 8 calls for one one-link task and 6 for a reply, so

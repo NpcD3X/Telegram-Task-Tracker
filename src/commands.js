@@ -1940,7 +1940,7 @@ async function sendImportHome(db, chatId, record, ctx, dedupeKey) {
   const listed = await listImportBatches(db, { limit: 5 });
   const lines = [
     '<b>Import</b>',
-    'Send a Telegram Desktop JSON export, a CSV file, or paste rows. Files must be 20 MB or smaller. Nothing is written until you confirm the dry run.',
+    'Send a Telegram Desktop JSON export, a CSV file, or paste rows. Files must be 1 MB or smaller; split a large export by date range in Telegram Desktop. Nothing is written until you confirm the dry run.',
     'CSV/pasted header: chat_id,message_id,posted_at,topic_id,sender_id,kind,reply_to,links. Time zone: values without a zone are UTC.',
   ];
   if (!listed.ok) lines.push(SCHEMA_PENDING);
@@ -1967,7 +1967,7 @@ async function sendImportAwaiting(db, chatId, record, ctx, dedupeKey) {
   await setImportAwaiting(db, record.userId, ctx.now);
   await send(db, {
     chatId,
-    text: 'Send the JSON or CSV file now, or paste rows. Files over 20 MB are refused. Use Cancel to stop.',
+    text: 'Send the JSON or CSV file now, or paste rows. Files over 1 MB are refused; split the export by date range. Use Cancel to stop.',
     keyboard: [[{ text: 'Cancel', callback_data: 'ad:import:cancel' }]],
     dedupeKey,
     now: ctx.now,
@@ -2128,7 +2128,7 @@ export async function handleImportInput(db, message, ctx) {
       await clearImportAwaiting(db, from.id);
       await send(db, {
         chatId: message.chat.id,
-        text: 'That file is over the 20 MB import limit. Split it and try again.',
+        text: 'That file is over the 1 MB import limit. Split the export by date range in Telegram Desktop and try again.',
         dedupeKey: `import:large:${message.chat.id}:${message.message_id}`,
         now: ctx.now,
       });
@@ -2159,7 +2159,7 @@ export async function handleImportInput(db, message, ctx) {
       await clearImportAwaiting(db, from.id);
       await send(db, {
         chatId: message.chat.id,
-        text: 'That file is over the 20 MB import limit. Split it and try again.',
+        text: 'That file is over the 1 MB import limit. Split the export by date range in Telegram Desktop and try again.',
         dedupeKey: `import:large-bytes:${message.chat.id}:${message.message_id}`,
         now: ctx.now,
       });

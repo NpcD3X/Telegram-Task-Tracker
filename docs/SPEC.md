@@ -468,12 +468,12 @@ Implementation notes:
   invalid, skipped service/edited/deleted/no-link/topic, total and the UTC
   assumption), asks for a confirm token, dedupes by chat+message id, applies in
   small idempotent chunks, retries failed rows and undoes by import id. Apply sets
-  the batch running with a 90-second lease; the every-minute cron applies 3 rows per
+  the batch running with a 90-second lease; the every-minute cron applies 2 rows per
   tick (one batch per tick) and sends one finished message, while Continue now is a
-  manual fallback and Pause/Cancel stop the run. The measured worst case is about 8
-  D1 calls for a one-link task and 6 for a reply, so 3 rows leave margin under the
-  50-query invocation limit after the cron's outbox drain. Files over 20 MB and
-  imports over 500 rows are refused. XLSX is not
+  manual fallback and Pause/Cancel stop the run. The measured worst case is 22 D1 calls for a two-task chunk, about 8
+  per one-link task and 6 per reply, so 2 rows leave margin under the
+  50-query invocation limit after the cron's outbox drain. Files over 1 MB and
+  imports over 500 rows are refused; split a large export by date range. XLSX is not
   supported and adds no dependency. Import and activity entries hold ids, counts and
   state only, never message text.
 - **Admin switches**: `trial_mode` is a label only (`TRIAL` in `/status` and the
