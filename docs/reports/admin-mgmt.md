@@ -2,9 +2,9 @@
 
 - PR: https://github.com/NpcD3X/Telegram-Task-Tracker/pull/17 (draft, not merged)
 - Branch: `agent/admin-mgmt`
-- Head at report time: `a87275a` (`Admin management phase 6: docs and test map`)
-- Tests: **242 passed, 0 failed** (`npm test`, Node 22.24.0)
-- CI: `tests` pass on `a87275a` (push run 50760012756, pull-request run 50760019796)
+- Head at report time: `694b5f3` (`Import file cap: 1 MB before parsing`)
+- Tests: **248 passed, 0 failed** (`npm test`, Node 22.24.0)
+- CI: `tests` pass on `694b5f3` (push run 50762605730, pull-request run 50762611066)
 - Live D1: **not touched**; no migration was applied and no deploy was run.
 
 This report is on its own branch (`agent/report-admin-mgmt`) and is never merged.
@@ -121,11 +121,19 @@ Other admins only see sections their permission groups allow: `scores`, `members
 - Parse JSON/CSV/pasted rows; UTF-8 (with/without BOM), UTF-16LE and UTF-16BE documents are decoded.
 - Dry run counts new, duplicate, invalid and skipped service/edited/deleted/no-link/topic rows, plus the UTC assumption.
 - Confirm token is bound to the actor, expires after five minutes, applies once.
-- Apply in chunks of 5; each item is idempotent and re-checks the chat+message id.
-- Failed rows can be retried; pending rows resume on the next Continue tap.
-- Undo by import id removes only rows applied by that batch, in chunks of 10.
-- Limits: 20 MB file, 500 rows per import. Larger files are refused with a clear message.
-- A 100-row dry run uses far fewer than the 50-query budget (tested).
+- Apply marks the batch running with a 90-second lease. The every-minute cron applies
+  2 rows per tick for one claimed batch; manual Continue applies one chunk, Pause
+  stops it and Cancel stops it permanently.
+- Each item is idempotent and re-checks the chat+message id. Overlapping ticks are
+  stopped by the lease; a crash resumes when the lease expires.
+- Finished batches send one message to the super admin, deduped by batch id. Undo
+  also runs over ticks in chunks of 10.
+- Chunk size is 2 because a measured two-task chunk uses 22 D1 calls (about 8 per
+  one-link task and 6 per reply), leaving margin under 50 after the cron outbox
+  drain.
+- Limits: 1 MB file, 500 rows per import. Larger files are rejected before download
+  or parsing, with a message to split the export by date range in Telegram Desktop.
+- A 100-row dry run and a 2-row auto tick stay inside the 50-query budget (tested).
 
 ## Edge cases handled
 
@@ -136,7 +144,8 @@ Other admins only see sections their permission groups allow: `scores`, `members
 - Forged/replayed callbacks: gate and permission checks run server-side; confirm tokens are single-use and actor-bound.
 - Admin removed mid-flow: bot-added admin record disappears; admin callbacks fail closed.
 - Silence flip: stale queued direct replies are purged; group posts/admin alerts stay.
-- Import: bad row, bad links, duplicate delivery, failed chunk, undo mid-way, encoding, oversize file.
+- Import: bad row, bad links, duplicate delivery, failed chunk, undo mid-way,
+  encoding, oversize file, overlapping ticks, crash/lease expiry.
 
 ## Not handled / not verified
 
@@ -155,7 +164,12 @@ Other admins only see sections their permission groups allow: `scores`, `members
 - **No real IDs/accounts**: `tests/no-real-accounts.test.mjs` passes; all fixtures use synthetic `user_a`, `setter`, `example.com` values.
 - **No live D1 writes**: no `wrangler` command was run; migrations were applied only to in-memory test databases.
 - **Logs hold no message text**: tests assert activity entries never contain a pasted URL or message body.
-- **Tests**: 242 passed, 0 failed; CI green on `a87275a`.
+- **Tests**: 248 passed, 0 failed; CI green on `694b5f3`.
+
+## Fixes after review
+
+1. **Auto-continue**: Apply sets a lease and the cron continues running/undoing batches, with pause/cancel, crash resume and one finished message. Chunk size 2, measured 22 D1 calls.
+2. **File cap**: 1 MB before download/parse, with a date-range split message.
 
 ## Open questions
 
