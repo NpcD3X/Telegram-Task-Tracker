@@ -1521,33 +1521,46 @@ function onOff(value) {
 
 function adminHomeScreen(record, ctx, settings) {
   const switches = ctx.policy?.switches ?? readSwitches(settings);
-  const rows = [];
-  if (hasPermission(record, 'data')) {
-    rows.push([{ text: 'Sync status', callback_data: 'ad:sync' }]);
-    rows.push([
-      { text: 'Data checks', callback_data: 'ad:checks' },
-      { text: 'Failed & outbox', callback_data: 'ad:failed' },
-    ]);
-    rows.push([{ text: 'Impact', callback_data: 'ad:impact:1' }]);
-    rows.push([{ text: 'Import', callback_data: 'ad:import' }]);
-  }
-  if (record.role === 'super_admin') {
-    rows.push([{ text: 'Export members CSV', callback_data: 'ad:export' }]);
-  }
-  if (hasPermission(record, 'settings')) {
-    rows.push([{ text: 'Diagnostics', callback_data: 'ad:diag' }]);
-    rows.push([{ text: 'Switches', callback_data: 'ad:switches' }]);
-    rows.push([
-      { text: 'Silence everyone', callback_data: 'ad:panic' },
-      { text: 'Restore replies', callback_data: 'ad:restore' },
-    ]);
-  }
-  if (record.role === 'super_admin') {
-    rows.push([{ text: 'Audit log', callback_data: 'ad:audit:1' }]);
-    rows.push([{ text: 'Logs', callback_data: 'ad:logs' }]);
-    rows.push([{ text: 'Admins', callback_data: 'ad:admins' }]);
-  }
-  rows.push([{ text: 'Main menu', callback_data: 'k:h' }]);
+  const canData = hasPermission(record, 'data');
+  const canSettings = hasPermission(record, 'settings');
+  const isSuper = record.role === 'super_admin';
+  // Two buttons per row, grouped by purpose. A button the role may not use is
+  // left out, and a row left empty is dropped, so nothing else changes.
+  const layout = [
+    [
+      [canData, 'Sync status', 'ad:sync'],
+      [canSettings, 'Diagnostics', 'ad:diag'],
+    ],
+    [
+      [canData, 'Data checks', 'ad:checks'],
+      [canData, 'Failed & outbox', 'ad:failed'],
+    ],
+    [
+      [canData, 'Impact', 'ad:impact:1'],
+      [canData, 'Import', 'ad:import'],
+    ],
+    [
+      [isSuper, 'Export members CSV', 'ad:export'],
+      [canSettings, 'Switches', 'ad:switches'],
+    ],
+    [
+      [canSettings, 'Silence everyone', 'ad:panic'],
+      [canSettings, 'Restore replies', 'ad:restore'],
+    ],
+    [
+      [isSuper, 'Logs', 'ad:logs'],
+      [isSuper, 'Audit log', 'ad:audit:1'],
+    ],
+    [
+      [isSuper, 'Admins', 'ad:admins'],
+      [true, 'Main menu', 'k:h'],
+    ],
+  ];
+  const rows = layout
+    .map((row) => row
+      .filter(([allowed]) => allowed)
+      .map(([, text, callbackData]) => ({ text, callback_data: callbackData })))
+    .filter((row) => row.length > 0);
   const lines = [
     '<b>Admin management</b>',
     `<pre>Role: ${escapeHtml(record.role)}

@@ -465,3 +465,29 @@ test('admin screens say schema update pending when 0004 is absent', async () => 
     world.close();
   }
 });
+
+test('the admin home keeps every button, two per row, in purpose groups', async () => {
+  const world = await adminWorld();
+  try {
+    const home = await press(world, 'ad:home');
+    const rows = home.params.reply_markup.inline_keyboard;
+    assert.equal(rows.length, 7);
+    assert.ok(rows.every((row) => row.length <= 2));
+    const data = buttons(home.params).map((button) => button.callback_data);
+    assert.equal(data.length, 14);
+    assert.equal(new Set(data).size, 14);
+    // Silence and Restore stay together on one row.
+    const panic = rows.find((row) => row.some((button) => button.callback_data === 'ad:panic'));
+    assert.deepEqual(panic.map((button) => button.callback_data), ['ad:panic', 'ad:restore']);
+    // Main menu is last.
+    assert.equal(rows.at(-1).at(-1).callback_data, 'k:h');
+
+    // A role with fewer permissions loses buttons but never leaves an empty row.
+    const bootstrap = await press(world, 'ad:home', { fromId: ADMIN_ID });
+    const bootstrapRows = bootstrap.params.reply_markup.inline_keyboard;
+    assert.ok(bootstrapRows.every((row) => row.length >= 1 && row.length <= 2));
+    assert.ok(!buttons(bootstrap.params).some((button) => ['ad:logs', 'ad:audit:1', 'ad:admins', 'ad:export'].includes(button.callback_data)));
+  } finally {
+    world.close?.();
+  }
+});
