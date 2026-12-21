@@ -18,6 +18,7 @@ import { readSettings } from './settings.js';
 import { appendAudit, displayName } from './scoring.js';
 import { escapeHtml } from './telegram.js';
 import { handlePrivateCommand, handleCallback, handleGroupTaskCommand } from './commands.js';
+import { buildPolicy } from './admin.js';
 import { storeReply, storeTask } from './store.js';
 
 export const ANONYMOUS_ADMIN_ID = 1087968824;
@@ -222,13 +223,14 @@ async function handleReply(db, {
 
 /** Process one update. Throws on internal errors; the caller stores it. */
 export async function processUpdate(db, update, {
-  settings, supergroupChatId, adminIds = [], now, telegram = null, retryFailed = null, sleep = null,
+  settings, supergroupChatId, adminIds = [], policy = null,
+  now, telegram = null, retryFailed = null, sleep = null,
 }) {
   if (!update || typeof update !== 'object') return { handled: false };
 
   if (update.callback_query) {
     await handleCallback(db, update.callback_query, {
-      settings, adminIds, now, telegram, retryFailed, supergroupChatId,
+      settings, adminIds, policy, now, telegram, retryFailed, supergroupChatId,
     });
     return { handled: true, kind: 'callback' };
   }
@@ -244,7 +246,7 @@ export async function processUpdate(db, update, {
 
   if (message.chat?.type === 'private') {
     const handled = await handlePrivateCommand(db, message, {
-      settings, supergroupChatId, adminIds, now, telegram, retryFailed, sleep,
+      settings, supergroupChatId, adminIds, policy, now, telegram, retryFailed, sleep,
     });
     return { handled, kind: 'private' };
   }
@@ -279,7 +281,7 @@ export async function processUpdate(db, update, {
   }
 
   const groupCommand = await handleGroupTaskCommand(db, message, {
-    settings, supergroupChatId, adminIds, now, telegram, retryFailed,
+    settings, supergroupChatId, adminIds, policy, now, telegram, retryFailed,
   });
   if (groupCommand) return { handled: true, kind: 'task_command' };
 
@@ -331,6 +333,7 @@ export async function handleWebhookRequest(request, {
   db,
   webhookSecret,
   adminIds,
+  policy = null,
   now,
   telegram = null,
 }) {
@@ -358,12 +361,26 @@ export async function handleWebhookRequest(request, {
 
   try {
     await setState(db, 'last_update_at', now);
-    const settings = await readSettings(db);
+    // A settings read failure must not silence admins. The gate gets an explicit
+    // failed-switch policy; members stay silent, admins and the super admin reply.
+    let settings = null;
+    let settingsFailed = false;
+    try {
+      settings = await readSettings(db);
+    } catch {
+      settingsFailed = true;
+    }
+    const replyPolicy = buildPolicy({
+      superAdminId: policy?.superAdminId ?? null,
+      forceReplies: policy?.forceReplies === true,
+      settings,
+      settingsFailed,
+    });
     const supergroupChatId = await readSupergroupChatId(db);
     await processUpdate(db, update, {
-      settings, supergroupChatId, adminIds, now, telegram,
+      settings, supergroupChatId, adminIds, policy: replyPolicy, now, telegram,
       retryFailed: (options = {}) => retryFailedUpdates(db, {
-        settings, supergroupChatId, adminIds, now, telegram, ...options,
+        settings, supergroupChatId, adminIds, policy: replyPolicy, now, telegram, ...options,
       }),
     });
     return new Response('ok', { status: 200 });
@@ -381,7 +398,7 @@ export async function handleWebhookRequest(request, {
 
 /** Replay failed updates. All task/reply/outbox writes are idempotent. */
 export async function retryFailedUpdates(db, {
-  settings, supergroupChatId, adminIds = [], now, telegram = null, limit = 5,
+  settings, supergroupChatId, adminIds = [], policy = null, now, telegram = null, limit = 5,
 }) {
   const rows = await db.all(
     `SELECT * FROM failed_updates
@@ -396,9 +413,9 @@ export async function retryFailedUpdates(db, {
     try {
       const update = JSON.parse(row.update_json);
       await processUpdate(db, update, {
-        settings, supergroupChatId, adminIds, now, telegram,
+        settings, supergroupChatId, adminIds, policy, now, telegram,
         retryFailed: (options = {}) => retryFailedUpdates(db, {
-          settings, supergroupChatId, adminIds, now, telegram, ...options,
+          settings, supergroupChatId, adminIds, policy, now, telegram, ...options,
         }),
       });
       await db.run(

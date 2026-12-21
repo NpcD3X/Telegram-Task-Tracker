@@ -7,19 +7,12 @@ import {
   ADMIN_ID, prepareSupergroup, privateUpdate, telegramDate, CHAT,
 } from './helpers/updates.mjs';
 import { processUpdate } from '../src/webhook.js';
+import { makeCtx } from './helpers/context.mjs';
 import { fakeTelegram } from '../src/telegram.js';
 import { readSettings } from '../src/settings.js';
 
 async function ctx(world, now = telegramDate('2026-06-15', '12:00:00')) {
-  world.settings = await readSettings(world.adapter);
-  return {
-    settings: world.settings,
-    supergroupChatId: CHAT,
-    adminIds: [ADMIN_ID],
-    now,
-    telegram: fakeTelegram(),
-    retryFailed: async () => ({ tried: 0, succeeded: 0, failed: 0 }),
-  };
+  return makeCtx(world, { now });
 }
 
 let counter = 0;

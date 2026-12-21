@@ -66,6 +66,34 @@ export const SETTING_DEFINITIONS = [
     default: 'false',
     values: ['true', 'false'],
   },
+  {
+    key: 'silent_members',
+    label: 'Silent mode: members',
+    description: 'Members get no reply at all. Tracking and scoring keep running.',
+    default: 'true',
+    values: ['true', 'false'],
+  },
+  {
+    key: 'silent_admins',
+    label: 'Silent mode: admins',
+    description: 'Admins get no reply at all. The super admin is never silenced.',
+    default: 'false',
+    values: ['true', 'false'],
+  },
+  {
+    key: 'silent_everyone',
+    label: 'Silent mode: everyone',
+    description: 'Nobody except the super admin gets a reply.',
+    default: 'false',
+    values: ['true', 'false'],
+  },
+  {
+    key: 'log_retention_days',
+    label: 'Activity log retention (days)',
+    description: 'Entries older than this are pruned in small batches by the daily job.',
+    default: '30',
+    values: ['7', '14', '30', '60', '90'],
+  },
 ];
 
 export const SETTING_DEFAULTS = Object.fromEntries(
@@ -90,6 +118,9 @@ export function normaliseSettings(input = {}) {
   result.bare_chat_link_counts = result.bare_chat_link_counts === 'true';
   result.shortened_links_count = result.shortened_links_count === 'true';
   result.task_own_link_counts = result.task_own_link_counts === 'true';
+  result.silent_members = result.silent_members === 'true';
+  result.silent_admins = result.silent_admins === 'true';
+  result.silent_everyone = result.silent_everyone === 'true';
   return result;
 }
 

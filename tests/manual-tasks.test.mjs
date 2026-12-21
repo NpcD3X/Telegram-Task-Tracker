@@ -9,6 +9,7 @@ import {
   ADMIN_ID, CHAT, SETTER_ID, messageUpdate, prepareSupergroup, privateUpdate, telegramDate,
 } from './helpers/updates.mjs';
 import { processUpdate } from '../src/webhook.js';
+import { makeCtx } from './helpers/context.mjs';
 import { fakeTelegram } from '../src/telegram.js';
 import { readSettings } from '../src/settings.js';
 import { parseTaskLinks } from '../src/commands.js';
@@ -19,11 +20,11 @@ let counter = 0;
 
 async function run(world, text, { telegram = fakeTelegram(), fromId = ADMIN_ID, now = telegramDate('2026-06-02', '12:00:00') } = {}) {
   counter += 1;
-  const settings = await readSettings(world.adapter);
+  const context = await makeCtx(world, { telegram, now });
   const before = (await world.adapter.get('SELECT COALESCE(MAX(id), 0) AS id FROM outbox')).id;
   await processUpdate(world.adapter, privateUpdate({
     fromId, username: 'admin', text, messageId: 7000 + counter,
-  }), { settings, supergroupChatId: CHAT, telegram, now, adminIds: [ADMIN_ID] });
+  }), context);
   const row = await world.adapter.get(
     "SELECT * FROM outbox WHERE id > ? AND method = 'sendMessage' ORDER BY id DESC LIMIT 1", [before],
   );
@@ -79,7 +80,7 @@ test('/addtasks skips tasks it already has and says so, without reading them aga
     await prepareSupergroup(world);
     await processUpdate(world.adapter, messageUpdate({
       messageId: 60, fromId: SETTER_ID, text: 'https://x.com/setter/status/1',
-    }), { settings: await readSettings(world.adapter), supergroupChatId: CHAT, now: telegramDate(), adminIds: [ADMIN_ID] });
+    }), await makeCtx(world, { now: telegramDate() }));
     const telegram = fakeTelegram();
     const { params } = await run(world, `/addtasks https://t.me/c/${INTERNAL}/101/60`, { telegram });
     assert.equal(telegram.calls.length, 0);
@@ -161,8 +162,7 @@ test('one summary at 18:00 UTC lists tasks recorded in the last 24 hours, to set
   const world = await makeWorld({ members: [] });
   try {
     await prepareSupergroup(world);
-    const settings = await readSettings(world.adapter);
-    const ctx = { settings, supergroupChatId: CHAT, now: telegramDate('2026-06-02', '09:00:00'), adminIds: [ADMIN_ID] };
+    const ctx = await makeCtx(world, { now: telegramDate('2026-06-02', '09:00:00') });
     await processUpdate(world.adapter, messageUpdate({
       messageId: 31, fromId: SETTER_ID, text: 'https://x.com/setter/status/1',
       date: telegramDate('2026-06-02', '08:50:00'),

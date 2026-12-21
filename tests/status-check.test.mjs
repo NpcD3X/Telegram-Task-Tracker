@@ -4,16 +4,19 @@ import assert from 'node:assert/strict';
 import { makeWorld } from './helpers/world.mjs';
 import { ADMIN_ID, prepareSupergroup, privateUpdate } from './helpers/updates.mjs';
 import { processUpdate } from '../src/webhook.js';
+import { makeCtx } from './helpers/context.mjs';
 import { fakeTelegram } from '../src/telegram.js';
 import { readSettings } from '../src/settings.js';
 
 let counter = 0;
 async function status(world) {
   counter += 1;
-  const settings = await readSettings(world.adapter);
+  const context = await makeCtx(world, {
+    telegram: fakeTelegram(), now: Math.floor(Date.now() / 1000),
+  });
   await processUpdate(world.adapter, privateUpdate({
     fromId: ADMIN_ID, username: 'admin', text: '/status', messageId: 9000 + counter,
-  }), { settings, telegram: fakeTelegram(), now: Math.floor(Date.now() / 1000), adminIds: [ADMIN_ID] });
+  }), context);
   const row = await world.adapter.get("SELECT * FROM outbox WHERE method = 'sendMessage' ORDER BY id DESC LIMIT 1");
   return JSON.parse(row.params_json).text;
 }

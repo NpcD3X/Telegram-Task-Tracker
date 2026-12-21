@@ -28,6 +28,7 @@ async function runtime(world) {
     db: world.adapter,
     webhookSecret: SECRET,
     adminIds: [ADMIN_ID],
+    policy: { superAdminId: null, forceReplies: true },
     now: telegramDate('2026-06-01', '12:00:00'),
   };
 }

@@ -8,6 +8,7 @@ import { handleWebhookRequest } from './webhook.js';
 import { makeTelegram, parseAdminIds } from './telegram.js';
 import { runCron } from './cron.js';
 import { drainOutbox } from './outbox.js';
+import { policyFromEnv } from './admin.js';
 
 export default {
   async fetch(request, env, ctx) {
@@ -22,6 +23,8 @@ export default {
       db,
       webhookSecret: env.TELEGRAM_WEBHOOK_SECRET,
       adminIds: parseAdminIds(env.ADMIN_IDS),
+      // The env half of the one reply policy. The webhook adds the switches.
+      policy: policyFromEnv(env),
       now,
       telegram,
     });

@@ -63,6 +63,7 @@ import { reconcileNoticesForTask, reconcileReplyNotice, NOTICE_STATUS_LABELS } f
 import { storeTask } from './store.js';
 import { probeTasks, buildDeletedNotice } from './probe.js';
 import { taskTypeLabel } from './receipts.js';
+import { gateFor } from './admin.js';
 
 const PAGE = 12;
 const MEMBER_COMMAND_LIMIT = 10;
@@ -78,6 +79,10 @@ export const SETTING_SHORT = {
   dedupe_scope: 'ds',
   army_average: 'aa',
   task_own_link_counts: 'ol',
+  silent_members: 'sm',
+  silent_admins: 'sa',
+  silent_everyone: 'se',
+  log_retention_days: 'lr',
 };
 
 const SHORT_TO_SETTING = Object.fromEntries(
@@ -117,10 +122,6 @@ function commandOf(text) {
     firstLine,
     body: String(text).split('\n').slice(1).join('\n'),
   };
-}
-
-function isAdmin(userId, adminIds) {
-  return adminIds.includes(Number(userId));
 }
 
 async function send(db, {
@@ -1578,7 +1579,12 @@ export async function handlePrivateCommand(db, message, ctx) {
   if (!from || typeof message.text !== 'string') return false;
   const parsed = commandOf(message.text);
   if (!parsed) return false;
-  const admin = isAdmin(from.id, ctx.adminIds);
+  // The single gate for every private reply, including the throttle reply.
+  const gate = await gateFor(db, {
+    userId: from.id, adminIds: ctx.adminIds, policy: ctx.policy,
+  });
+  if (!gate.reply) return true;
+  const admin = gate.role === 'admin' || gate.role === 'super_admin';
   const memberCommands = new Set(['start', 'score', 'month', 'myid', 'help', 'outstanding']);
   const adminCommands = new Set([
     'admin', 'members', 'unlinked', 'member', 'addmember', 'remove', 'restore',
@@ -1673,7 +1679,13 @@ export async function handleGroupTaskCommand(db, message, ctx) {
   }
   const from = message.from;
   if (!from) return false;
-  if (!isAdmin(from.id, ctx.adminIds)) {
+  // A silenced setter still gets no group-command reply. Tracking is separate.
+  const gate = await gateFor(db, {
+    userId: from.id, adminIds: ctx.adminIds, policy: ctx.policy,
+  });
+  if (!gate.reply) return true;
+  const admin = gate.role === 'admin' || gate.role === 'super_admin';
+  if (!admin) {
     const setter = await db.get('SELECT 1 AS ok FROM setters WHERE user_id = ?', [from.id]);
     if (!setter) return true;
   }
@@ -2026,7 +2038,13 @@ async function editMenu(db, callback, screen, ctx) {
 export async function handleCallback(db, callback, ctx) {
   const userId = callback.from?.id;
   const data = String(callback.data ?? '');
-  if (!isAdmin(userId, ctx.adminIds)) {
+  // Every callback answer and edit goes through the same gate.
+  const gate = await gateFor(db, {
+    userId, adminIds: ctx.adminIds, policy: ctx.policy,
+  });
+  if (!gate.reply) return;
+  const admin = gate.role === 'admin' || gate.role === 'super_admin';
+  if (!admin) {
     await answerCallback(db, callback.id, 'Not available.', ctx.now);
     return;
   }

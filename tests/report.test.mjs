@@ -5,6 +5,7 @@ import {
   ADMIN_ID, CHAT, prepareSupergroup, privateUpdate, telegramDate,
 } from './helpers/updates.mjs';
 import { processUpdate } from '../src/webhook.js';
+import { makeCtx } from './helpers/context.mjs';
 import { normaliseSettings, readSettings } from '../src/settings.js';
 import { getArmyTaskCounts, getScoreRows, armyAveragePercent } from '../src/scoring.js';
 import { buildReport } from '../src/report.js';
@@ -50,10 +51,8 @@ async function makeReportWorld() {
 }
 
 async function command(world, text, { fromId = ADMIN_ID, messageId = 900, now = NOW } = {}) {
-  const settings = await readSettings(world.adapter);
-  await processUpdate(world.adapter, privateUpdate({ fromId, username: fromId === ADMIN_ID ? 'admin' : 'user_a', text, messageId }), {
-    settings, supergroupChatId: CHAT, adminIds: [ADMIN_ID], now,
-  });
+  const context = await makeCtx(world, { now });
+  await processUpdate(world.adapter, privateUpdate({ fromId, username: fromId === ADMIN_ID ? 'admin' : 'user_a', text, messageId }), context);
   const row = await world.adapter.get('SELECT * FROM outbox ORDER BY id DESC LIMIT 1');
   return row ? JSON.parse(row.params_json).text : null;
 }

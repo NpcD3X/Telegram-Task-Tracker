@@ -5,6 +5,7 @@ import {
   CHAT, ADMIN_ID, SETTER_ID, messageUpdate, prepareSupergroup, privateUpdate, telegramDate,
 } from './helpers/updates.mjs';
 import { processUpdate } from '../src/webhook.js';
+import { makeCtx } from './helpers/context.mjs';
 import { fakeTelegram } from '../src/telegram.js';
 import { readSettings } from '../src/settings.js';
 import { getMemberScore, voidTask } from '../src/scoring.js';
@@ -13,15 +14,7 @@ import { runCron } from '../src/cron.js';
 import { buildBackup } from '../src/backup.js';
 
 async function ctx(world, { telegram = fakeTelegram(), now = telegramDate('2026-06-01', '12:00:00') } = {}) {
-  world.settings = await readSettings(world.adapter);
-  return {
-    settings: world.settings,
-    supergroupChatId: CHAT,
-    adminIds: [ADMIN_ID],
-    now,
-    telegram,
-    retryFailed: async () => ({ tried: 0, succeeded: 0, failed: 0 }),
-  };
+  return makeCtx(world, { telegram, now });
 }
 
 async function privateCommand(world, text, options = {}) {
