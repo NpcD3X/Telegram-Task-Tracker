@@ -13,6 +13,7 @@ import {
   importTelegramExport,
 } from '../tools/import-telegram-export.mjs';
 import { processUpdate } from '../src/webhook.js';
+import { makeCtx } from './helpers/context.mjs';
 import { parseOldScoreLine, verifyOldScores } from '../tools/verify-old-scores.mjs';
 import { getMemberScore, getScoreRows } from '../src/scoring.js';
 import { readSettings } from '../src/settings.js';
@@ -200,12 +201,7 @@ test('the importer and the webhook store the same rows for the same messages', a
     const data = syntheticExport();
     await importTelegramExport(importWorld.adapter, data, { now });
 
-    const context = {
-      settings: hookWorld.settings,
-      supergroupChatId: CHAT,
-      adminIds: [ADMIN_ID],
-      now,
-    };
+    const context = await makeCtx(hookWorld, { now });
     for (const message of data.messages) {
       const bot = exportMessageToBot(message);
       await processUpdate(hookWorld.adapter, messageUpdate({

@@ -379,6 +379,17 @@ could not classify" lists; settings screen for the tunable settings; `/status`;
 `/report [range]` sends one live summary message for all five Armies in seed order
 (Global, Vietnamese, Persian, Turkish, Russian).
 
+Admin management adds a `/admin` menu and an **Admin management** button on `/start`
+and `/menu`: sync status, diagnostics, switches, panic/restore, admin list, audit
+log, activity log, data checks, failed/outbox, impact, CSV export and import. The
+super admin sees everything; other admins see only their permission groups
+(`scores`, `members`, `tasks`, `data`, `settings`). Admin management itself is
+disabled when `SUPER_ADMIN_ID` is missing or invalid. Sync status is up to date when
+failed updates are 0, unsent outbox rows are 0, there is no webhook error in the last
+hour and the additive admin/import schema is present. A silence flip drops queued
+unsent direct replies and callback answers for the newly silenced roles, never group
+posts or admin alerts.
+
 `/report` is manual only: no cron, no automatic send, no file. Its default period is
 this month so far. The argument is the same parser as `/score` (month, day, or
 start..end) and is validated. For each Army it shows the non-voided task count with
@@ -438,6 +449,38 @@ Implementation notes:
 - If Telegram sends `left_chat_member`, the admins get a warning with a Remove
   from tracking button. Delivery of that service message is **not verified**.
 
+## Admin management, activity log and import
+
+- **Confirm tokens** are bound to the actor, expire after five minutes and apply
+  once. Admin and settings changes write `audit_log` with actor, action, target and
+  before/after. The super admin and env bootstrap admins are locked against removal
+  or demotion through the bot.
+- **Activity log** (`activity_log`) stores timestamp, actor id/role, kind
+  (`member_command`, `member_button`, `admin_command`, `admin_button`,
+  `admin_change`, `denied`, `system`), action/button name, outcome (`replied`,
+  `silent`, `throttled`, `denied`, `error`) and reason. It never stores message text
+  or link arguments. Every private command and callback is logged, including silent
+  and denied ones. Group message tracking is not logged. Logging failure never
+  changes the response. Retention is `log_retention_days` (default 30), pruned in
+  bounded daily batches.
+- **Import** (`import_batches`, `import_items`, migration 0005) accepts Telegram
+  Desktop JSON, CSV and pasted rows. It parses, shows a dry run (new, duplicate,
+  invalid, skipped service/edited/deleted/no-link/topic, total and the UTC
+  assumption), asks for a confirm token, dedupes by chat+message id, applies in
+  small idempotent chunks, retries failed rows and undoes by import id. Apply sets
+  the batch running with a 90-second lease; the every-minute cron applies 2 rows per
+  tick (one batch per tick) and sends one finished message, while Continue now is a
+  manual fallback and Pause/Cancel stop the run. The measured worst case is 22 D1 calls for a two-task chunk, about 8
+  per one-link task and 6 per reply, so 2 rows leave margin under the
+  50-query invocation limit after the cron's outbox drain. Files over 1 MB and
+  imports over 500 rows are refused; split a large export by date range. XLSX is not
+  supported and adds no dependency. Import and activity entries hold ids, counts and
+  state only, never message text.
+- **Admin switches**: `trial_mode` is a label only (`TRIAL` in `/status` and the
+  digest header). `chat_messages_enabled` stays the group master switch.
+  `silent_members`, `silent_admins` and `silent_everyone` control the gate; panic
+  sets all three and restore clears them.
+
 ## Platform
 
 Cloudflare Worker with the Telegram webhook (check
@@ -446,16 +489,28 @@ Cloudflare Worker with the Telegram webhook (check
 updates only if verified useful).
 
 Respond fast; every write is idempotent (unique on chat id + message id). D1
-migrations in `migrations/`. `wrangler.toml` has placeholders only (no database id,
-no account id). Zero runtime dependencies unless the owner approves one. Tests run
-the REAL SQL, with the real migrations, on SQLite (`node:sqlite`, Node 22; the module
-is marked experimental by Node 22 and that is noted here), never mocks of the
-database.
+migrations in `migrations/` are additive (`CREATE ... IF NOT EXISTS`, no drops or
+renames). The owner applies reviewed migrations through the agreed schema route;
+never run a live migration from an agent session. `wrangler.toml` has placeholders
+only (no database id, no account id). Zero runtime dependencies unless the owner
+approves one. Tests run the REAL SQL, with the real migrations, on SQLite
+(`node:sqlite`, Node 22; the module is marked experimental by Node 22 and that is
+noted here), never mocks of the database.
 
 ## Security
 
-Only ADMIN_IDS reach admin features. No unauthenticated path. No secret in logs or
-errors. Parameterised SQL only; escape all output. Log ids only, never member names.
+Roles are `super_admin` (env `SUPER_ADMIN_ID`), `admin` (env `ADMIN_IDS` bootstrap
+plus bot-added admins), `member` and `other`. One explicit `ctx.policy` is built at
+the webhook boundary and threaded through `processUpdate`, `handlePrivateCommand`,
+`handleCallback` and `handleGroupTaskCommand`; every direct reply, callback answer,
+throttle reply and group-command reply passes the same gate. No unauthenticated
+path. No secret in logs or errors. Parameterised SQL only; escape all output. Log
+ids and role only, never member names or message text.
+
+`FORCE_REPLIES=1` overrides all silence switches. If `SUPER_ADMIN_ID` is missing or
+invalid, Admin management is disabled and admins are never silenced. If settings
+cannot be read, members stay silent while admins and the super admin still reply.
+The super admin is never silenced.
 
 ## Tunable settings
 
@@ -473,6 +528,11 @@ the parallel run.
 | `dedupe_scope` | `all` | `all`, `month` |
 | `army_average` | `mean_of_members` | `mean_of_members`, `overall` |
 | `task_own_link_counts` | `false` | `true`, `false` |
+| `trial_mode` | `false` | `true`, `false`; label only (`TRIAL` in `/status` and digest) |
+| `silent_members` | `true` | `true`, `false` |
+| `silent_admins` | `false` | `true`, `false` |
+| `silent_everyone` | `false` | `true`, `false` |
+| `log_retention_days` | `30` | `7`, `14`, `30`, `60`, `90` |
 
 ## Verification notes
 

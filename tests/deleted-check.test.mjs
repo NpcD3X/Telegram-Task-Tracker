@@ -8,6 +8,7 @@ import {
   CHAT, ADMIN_ID, prepareSupergroup, privateUpdate, telegramDate,
 } from './helpers/updates.mjs';
 import { processUpdate } from '../src/webhook.js';
+import { makeCtx } from './helpers/context.mjs';
 import {
   fakeTelegram, fakeFailure, failureReason, makeTelegram,
 } from '../src/telegram.js';
@@ -38,11 +39,7 @@ const outboxTexts = async (world) => (await world.adapter.all('SELECT * FROM out
   .map((row) => ({ key: row.dedupe_key, params: JSON.parse(row.params_json) }));
 
 async function ctx(world, telegram = fakeTelegram(), now = telegramDate('2026-06-01', '12:00:00')) {
-  world.settings = await readSettings(world.adapter);
-  return {
-    settings: world.settings, supergroupChatId: CHAT, adminIds: [ADMIN_ID], now, telegram,
-    sleep: noSleep, retryFailed: async () => ({ tried: 0, succeeded: 0, failed: 0 }),
-  };
+  return makeCtx(world, { telegram, now, sleep: noSleep });
 }
 
 async function command(world, text, { fromId = ADMIN_ID, messageId = 2000, telegram } = {}) {

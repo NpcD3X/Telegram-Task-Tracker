@@ -6,6 +6,7 @@ import {
   ADMIN_ID, CHAT, SETTER_ID, messageUpdate, prepareSupergroup, telegramDate,
 } from './helpers/updates.mjs';
 import { processUpdate } from '../src/webhook.js';
+import { makeCtx } from './helpers/context.mjs';
 import { sqliteAdapter } from '../src/db.js';
 import { addDays, getMemberScore, getScoreRows } from '../src/scoring.js';
 import { classifyTask, parseLink } from '../src/links.js';
@@ -523,8 +524,8 @@ test('shuffled arrival order and double replay produce identical scores', async 
         text: `https://x.com/reply_${index}/status/${900 + index}`,
       }));
     }
-    const contextA = { settings: worldA.settings, supergroupChatId: CHAT, adminIds: [ADMIN_ID], now };
-    const contextB = { settings: worldB.settings, supergroupChatId: CHAT, adminIds: [ADMIN_ID], now };
+    const contextA = await makeCtx(worldA, { now });
+    const contextB = await makeCtx(worldB, { now });
     for (const update of updates) {
       await processUpdate(worldA.adapter, update, contextA);
       await processUpdate(worldA.adapter, update, contextA);

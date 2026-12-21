@@ -8,6 +8,7 @@ import { handleWebhookRequest } from './webhook.js';
 import { makeTelegram, parseAdminIds } from './telegram.js';
 import { runCron } from './cron.js';
 import { drainOutbox } from './outbox.js';
+import { parseSuperAdminId, policyFromEnv } from './admin.js';
 
 export default {
   async fetch(request, env, ctx) {
@@ -22,6 +23,8 @@ export default {
       db,
       webhookSecret: env.TELEGRAM_WEBHOOK_SECRET,
       adminIds: parseAdminIds(env.ADMIN_IDS),
+      // The env half of the one reply policy. The webhook adds the switches.
+      policy: policyFromEnv(env),
       now,
       telegram,
     });
@@ -40,6 +43,7 @@ export default {
     await runCron(controller, db, {
       telegram: makeTelegram(env.TELEGRAM_BOT_TOKEN),
       adminIds: parseAdminIds(env.ADMIN_IDS),
+      superAdminId: parseSuperAdminId(env.SUPER_ADMIN_ID),
       now: Math.floor((controller?.scheduledTime ?? Date.now()) / 1000),
       deletedCheck: String(env.DELETED_CHECK ?? 'on').trim().toLowerCase() !== 'off',
     });

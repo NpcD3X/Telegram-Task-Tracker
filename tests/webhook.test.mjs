@@ -11,6 +11,7 @@ import {
   telegramDate,
 } from './helpers/updates.mjs';
 import { processUpdate, ANONYMOUS_ADMIN_ID } from '../src/webhook.js';
+import { makeCtx } from './helpers/context.mjs';
 import { getMemberScore, getScoreRows, undoVoidTask, voidTask } from '../src/scoring.js';
 import { drainOutbox } from '../src/outbox.js';
 import { fakeTelegram } from '../src/telegram.js';
@@ -25,12 +26,8 @@ import { readSettings } from '../src/settings.js';
 import { addMember, linkOnSight } from '../src/members.js';
 
 async function deliver(world, update, { admins = [ADMIN_ID], now = telegramDate(), chatId = CHAT } = {}) {
-  return processUpdate(world.adapter, update, {
-    settings: world.settings,
-    supergroupChatId: chatId,
-    adminIds: admins,
-    now,
-  });
+  const context = await makeCtx(world, { adminIds: admins, now, supergroupChatId: chatId });
+  return processUpdate(world.adapter, update, context);
 }
 
 async function outbox(world) {
