@@ -167,6 +167,401 @@ export async function logActivity(db, entry = {}) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Admin list, permissions, confirm tokens, sync status and diagnostics.
+// ---------------------------------------------------------------------------
+
+export const PERMISSIONS = ['scores', 'members', 'tasks', 'data', 'settings'];
+export const ALL_PERMISSIONS = PERMISSIONS.join(',');
+const PERMISSION_SET = new Set(PERMISSIONS);
+
+/** Positive Telegram user id or null. Channels and negative ids are rejected. */
+export function parseAdminId(value) {
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number > 0 ? number : null;
+}
+
+export function normalizePermissions(value) {
+  const raw = Array.isArray(value) ? value : String(value ?? '').split(/[,\s]+/);
+  const wanted = new Set(raw.map((item) => String(item).trim().toLowerCase()).filter(Boolean));
+  if (wanted.has('all') || wanted.has('*')) return ALL_PERMISSIONS;
+  return PERMISSIONS.filter((permission) => wanted.has(permission)).join(',');
+}
+
+export function hasPermission(record, permission) {
+  if (!record) return false;
+  if (record.role === 'super_admin') return true;
+  return normalizePermissions(record.permissions).split(',').includes(permission);
+}
+
+/** The admin record for one user: env super admin, env bootstrap or bot-added. */
+export async function adminRecord(db, userId, {
+  superAdminId = null, adminIds = [],
+} = {}) {
+  const id = parseAdminId(userId);
+  if (!id) return null;
+  if (superAdminId && id === Number(superAdminId)) {
+    return {
+      userId: id, role: 'super_admin', source: 'env', permissions: ALL_PERMISSIONS, locked: true,
+    };
+  }
+  if ((adminIds ?? []).map(Number).includes(id)) {
+    return {
+      userId: id, role: 'admin', source: 'env bootstrap', permissions: ALL_PERMISSIONS, locked: true,
+    };
+  }
+  try {
+    const row = await db.get(
+      'SELECT user_id, role, permissions, added_by, added_at FROM admins WHERE user_id = ?',
+      [id],
+    );
+    if (!row || row.role !== 'admin') return null;
+    return {
+      userId: Number(row.user_id),
+      role: 'admin',
+      source: 'bot-added',
+      permissions: normalizePermissions(row.permissions),
+      locked: false,
+      addedBy: row.added_by ?? null,
+      addedAt: row.added_at ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Every admin, env first. `schemaPending` is true when the admins table is absent. */
+export async function listAdmins(db, { superAdminId = null, adminIds = [] } = {}) {
+  const rows = [];
+  const seen = new Set();
+  if (superAdminId) {
+    const record = await adminRecord(db, superAdminId, { superAdminId, adminIds });
+    if (record) {
+      rows.push(record);
+      seen.add(record.userId);
+    }
+  }
+  for (const id of adminIds ?? []) {
+    const number = Number(id);
+    if (!Number.isSafeInteger(number) || seen.has(number)) continue;
+    const record = await adminRecord(db, number, { superAdminId, adminIds });
+    if (record) {
+      rows.push(record);
+      seen.add(number);
+    }
+  }
+  let schemaPending = false;
+  try {
+    const dbRows = await db.all(
+      'SELECT user_id, role, permissions, added_by, added_at FROM admins ORDER BY added_at, user_id',
+    );
+    for (const row of dbRows) {
+      const number = Number(row.user_id);
+      if (seen.has(number) || row.role !== 'admin') continue;
+      rows.push({
+        userId: number,
+        role: 'admin',
+        source: 'bot-added',
+        permissions: normalizePermissions(row.permissions),
+        locked: false,
+        addedBy: row.added_by ?? null,
+        addedAt: row.added_at ?? null,
+      });
+      seen.add(number);
+    }
+  } catch {
+    schemaPending = true;
+  }
+  return { rows, schemaPending };
+}
+
+export async function addAdmin(db, {
+  userId, permissions = ALL_PERMISSIONS, addedBy = null, now,
+  superAdminId = null, adminIds = [],
+}) {
+  const id = parseAdminId(userId);
+  if (!id) return { ok: false, reason: 'invalid_id' };
+  if (superAdminId && id === Number(superAdminId)) return { ok: false, reason: 'locked' };
+  if ((adminIds ?? []).map(Number).includes(id)) return { ok: false, reason: 'locked' };
+  const perms = permissions === undefined ? ALL_PERMISSIONS : normalizePermissions(permissions);
+  try {
+    const existing = await db.get('SELECT 1 AS ok FROM admins WHERE user_id = ?', [id]);
+    if (existing) return { ok: false, reason: 'already_admin' };
+    await db.run(
+      `INSERT INTO admins (user_id, role, permissions, added_by, added_at)
+       VALUES (?, 'admin', ?, ?, ?)`,
+      [id, perms, addedBy, Number(now ?? Math.floor(Date.now() / 1000))],
+    );
+    return { ok: true, userId: id, permissions: perms };
+  } catch {
+    return { ok: false, reason: SCHEMA_PENDING };
+  }
+}
+
+export async function removeAdmin(db, {
+  userId, superAdminId = null, adminIds = [],
+}) {
+  const id = parseAdminId(userId);
+  if (!id) return { ok: false, reason: 'invalid_id' };
+  if (superAdminId && id === Number(superAdminId)) return { ok: false, reason: 'locked' };
+  if ((adminIds ?? []).map(Number).includes(id)) return { ok: false, reason: 'locked' };
+  try {
+    const result = await db.run('DELETE FROM admins WHERE user_id = ?', [id]);
+    if (Number(result?.changes ?? 0) === 0) return { ok: false, reason: 'not_found' };
+    return { ok: true, userId: id };
+  } catch {
+    return { ok: false, reason: SCHEMA_PENDING };
+  }
+}
+
+export async function setAdminPermissions(db, {
+  userId, permissions, superAdminId = null, adminIds = [],
+}) {
+  const id = parseAdminId(userId);
+  if (!id) return { ok: false, reason: 'invalid_id' };
+  if (superAdminId && id === Number(superAdminId)) return { ok: false, reason: 'locked' };
+  if ((adminIds ?? []).map(Number).includes(id)) return { ok: false, reason: 'locked' };
+  const perms = normalizePermissions(permissions);
+  try {
+    const result = await db.run(
+      'UPDATE admins SET permissions = ? WHERE user_id = ?',
+      [perms, id],
+    );
+    if (Number(result?.changes ?? 0) === 0) return { ok: false, reason: 'not_found' };
+    return { ok: true, userId: id, permissions: perms };
+  } catch {
+    return { ok: false, reason: SCHEMA_PENDING };
+  }
+}
+
+/** Users who already have a known Telegram id, for the add-admin picker. */
+export async function recentUsers(db, { limit = 8 } = {}) {
+  const rows = [];
+  const seen = new Set();
+  try {
+    const members = await db.all(
+      'SELECT user_id, username FROM members WHERE user_id IS NOT NULL ORDER BY id DESC LIMIT ?',
+      [Math.max(1, Math.min(20, Number(limit) || 8))],
+    );
+    for (const row of members) {
+      const id = Number(row.user_id);
+      if (!seen.has(id)) {
+        seen.add(id);
+        rows.push({ id, label: row.username ? `@${row.username}` : String(id) });
+      }
+    }
+  } catch {
+    // No members table: no picker entries.
+  }
+  try {
+    const setters = await db.all(
+      'SELECT user_id FROM setters ORDER BY added_at DESC LIMIT ?',
+      [Math.max(1, Math.min(20, Number(limit) || 8))],
+    );
+    for (const row of setters) {
+      const id = Number(row.user_id);
+      if (!seen.has(id)) {
+        seen.add(id);
+        rows.push({ id, label: String(id) });
+      }
+    }
+  } catch {
+    // No setters table: no picker entries.
+  }
+  return rows.slice(0, Math.max(1, Math.min(20, Number(limit) || 8)));
+}
+
+export function newConfirmId() {
+  const uuid = globalThis.crypto?.randomUUID?.();
+  if (uuid) return uuid.replace(/-/g, '').slice(0, 24);
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export async function newConfirm(db, {
+  userId, action, target = null, now, ttlSeconds = 300, id = null,
+}) {
+  const token = id ?? newConfirmId();
+  const at = Number(now ?? Math.floor(Date.now() / 1000));
+  try {
+    await db.run(
+      `INSERT INTO admin_confirms
+         (id, user_id, action, target, created_at, expires_at, used)
+       VALUES (?, ?, ?, ?, ?, ?, 0)`,
+      [token, parseAdminId(userId), String(action), target ?? null, at, at + ttlSeconds],
+    );
+    return { ok: true, id: token, expiresAt: at + ttlSeconds };
+  } catch {
+    return { ok: false, reason: SCHEMA_PENDING };
+  }
+}
+
+export async function takeConfirm(db, { id, userId, now }) {
+  const at = Number(now ?? Math.floor(Date.now() / 1000));
+  try {
+    const row = await db.get('SELECT * FROM admin_confirms WHERE id = ?', [String(id)]);
+    if (!row) return { ok: false, reason: 'not_found' };
+    if (Number(row.user_id) !== Number(userId)) return { ok: false, reason: 'not_yours' };
+    if (Number(row.used) === 1) return { ok: false, reason: 'used' };
+    if (Number(row.expires_at) < at) return { ok: false, reason: 'expired' };
+    const result = await db.run(
+      'UPDATE admin_confirms SET used = 1 WHERE id = ? AND used = 0',
+      [String(id)],
+    );
+    if (Number(result?.changes ?? 0) !== 1) return { ok: false, reason: 'used' };
+    return { ok: true, action: row.action, target: row.target };
+  } catch {
+    return { ok: false, reason: SCHEMA_PENDING };
+  }
+}
+
+function shortTime(seconds) {
+  const value = Number(seconds ?? 0);
+  if (!value) return 'never';
+  return new Date(value * 1000).toISOString().slice(0, 16).replace('T', ' ');
+}
+
+/**
+ * Read-only sync status. It never assumes a newer column exists: failed_updates
+ * is read through received_at, and missing 0004 tables are reported as pending.
+ */
+export async function syncStatus(db, {
+  now = Math.floor(Date.now() / 1000), telegram = null,
+} = {}) {
+  const safeGet = async (sql, params = []) => {
+    try {
+      return await db.get(sql, params);
+    } catch {
+      return null;
+    }
+  };
+  const safeAll = async (sql, params = []) => {
+    try {
+      return await db.all(sql, params);
+    } catch {
+      return null;
+    }
+  };
+
+  const failedRow = await safeGet(
+    'SELECT COUNT(*) AS n FROM failed_updates WHERE resolved_at IS NULL',
+  );
+  const failed = failedRow ? Number(failedRow.n ?? 0) : null;
+  const failedLast = await safeGet(
+    `SELECT last_error, received_at FROM failed_updates
+     WHERE resolved_at IS NULL ORDER BY id DESC LIMIT 1`,
+  );
+  const outboxRow = await safeGet(
+    'SELECT COUNT(*) AS n FROM outbox WHERE sent_at IS NULL',
+  );
+  const outbox = outboxRow ? Number(outboxRow.n ?? 0) : null;
+  const digestRow = await safeGet(
+    "SELECT value FROM bot_state WHERE key = 'last_digest_at'",
+  );
+  const lastUpdateRow = await safeGet(
+    "SELECT value FROM bot_state WHERE key = 'last_update_at'",
+  );
+  const audit = await safeAll(
+    'SELECT at, actor_user_id, action FROM audit_log ORDER BY id DESC LIMIT 3',
+  );
+  const tableExists = async (name) => Boolean(await safeGet(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+    [name],
+  ));
+  const importTable = await tableExists('import_batches');
+  const importRow = importTable
+    ? await safeGet(
+      `SELECT created_at, status, source FROM import_batches
+       ORDER BY created_at DESC LIMIT 1`,
+    )
+    : null;
+  const schemaPending = [];
+  if (!importTable) schemaPending.push('import_batches');
+  if (audit === null) schemaPending.push('audit_log');
+  if (!(await tableExists('admins'))) schemaPending.push('admins');
+  if (!(await tableExists('activity_log'))) schemaPending.push('activity_log');
+
+  let webhook = {
+    known: false, pending: null, error: false, text: 'not checked',
+  };
+  if (telegram?.call) {
+    try {
+      const info = await telegram.call('getWebhookInfo', {});
+      if (info.ok) {
+        const pending = Number(info.result?.pending_update_count ?? 0);
+        const lastErrorAt = Number(info.result?.last_error_date ?? 0);
+        const error = lastErrorAt > 0 && lastErrorAt > Number(now) - 3600;
+        webhook = {
+          known: true,
+          pending,
+          error,
+          text: `pending ${pending}, last error ${error ? 'set' : 'none'} in the last hour`,
+        };
+      } else {
+        webhook = {
+          known: false, pending: null, error: false, text: `unavailable (${info.errorCode ?? 0})`,
+        };
+      }
+    } catch {
+      webhook = {
+        known: false, pending: null, error: false, text: 'unavailable',
+      };
+    }
+  } else {
+    webhook.text = `not checked (last update ${shortTime(lastUpdateRow?.value)})`;
+  }
+
+  const ok = failed === 0
+    && outbox === 0
+    && !(webhook.known && webhook.error)
+    && schemaPending.length === 0;
+  const lines = [
+    `<b>Sync status</b> — ${ok ? 'up to date' : 'NOT up to date'}`,
+    'Rule: 0 failed updates, 0 unsent outbox rows, no webhook error, and the 0004 schema present.',
+    `<pre>Failed updates: ${failed ?? '?'}${failedLast?.last_error ? ` (last: ${escapeText(failedLast.last_error)})` : ''}
+Outbox pending: ${outbox ?? '?'}
+Webhook: ${escapeText(webhook.text)}
+Last digest: ${shortTime(digestRow?.value)}
+Last update: ${shortTime(lastUpdateRow?.value)}
+Last import: ${importRow ? `${escapeText(importRow.status ?? '?')} ${shortTime(importRow.created_at)} (${escapeText(importRow.source ?? '?')})` : (schemaPending.includes('import_batches') ? 'schema update pending' : 'none yet')}
+Schema: ${schemaPending.length === 0 ? '0004 present' : `schema update pending: ${schemaPending.join(', ')}`}</pre>`,
+  ];
+  if (audit === null) {
+    lines.push('Recent changes: schema update pending.');
+  } else if (audit.length === 0) {
+    lines.push('Recent changes: none.');
+  } else {
+    lines.push(`Recent changes: ${audit.map((row) => `${shortTime(row.at)} ${row.action} by ${row.actor_user_id ?? '?'}`).join('; ')}`);
+  }
+  return {
+    ok, text: lines.join('\n'), failed, outbox, webhook, schemaPending,
+  };
+}
+
+function escapeText(value) {
+  return String(value ?? '').replace(/[&<>]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[char]));
+}
+
+/** "Why am I silent?" for the current user, with the rule that decided it. */
+export function diagnosticsText({ gate, policy = null, settings = null } = {}) {
+  const switches = policy?.switches ?? readSwitches(settings);
+  const lines = [
+    '<b>Why am I silent?</b>',
+    `<pre>Role: ${escapeText(gate?.role ?? 'unknown')}
+Reply now: ${gate?.reply ? 'yes' : 'no'}
+Reason: ${escapeText(gate?.reason ?? 'unknown')}
+SUPER_ADMIN_ID: ${policy?.superAdminId ? 'configured' : 'not set or invalid'}
+FORCE_REPLIES: ${policy?.forceReplies ? 'on' : 'off'}
+Settings read: ${switches.failed ? 'FAILED (members silent, admins on)' : 'ok'}
+silent_members: ${switches.members ? 'on' : 'off'}
+silent_admins: ${switches.admins ? 'on' : 'off'}
+silent_everyone: ${switches.everyone ? 'on' : 'off'}
+trial_mode: ${settings?.trial_mode ? 'on' : 'off'}</pre>`,
+    'Rule order: FORCE_REPLIES, super admin, missing SUPER_ADMIN_ID (admins reply), unreadable settings (members silent), everyone, admins, members.',
+    'The super admin is never silenced. Admin management never prints env values.',
+  ];
+  return lines.join('\n');
+}
+
 /** Bounded prune: at most `limit` rows per daily job, never an unbounded delete. */
 export async function pruneActivity(db, { now, days = 30, limit = 200 } = {}) {
   const cutoff = Number(now ?? Math.floor(Date.now() / 1000))

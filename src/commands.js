@@ -63,7 +63,25 @@ import { reconcileNoticesForTask, reconcileReplyNotice, NOTICE_STATUS_LABELS } f
 import { storeTask } from './store.js';
 import { probeTasks, buildDeletedNotice } from './probe.js';
 import { taskTypeLabel } from './receipts.js';
-import { gateFor } from './admin.js';
+import {
+  ALL_PERMISSIONS,
+  PERMISSIONS,
+  SCHEMA_PENDING,
+  addAdmin,
+  adminRecord,
+  diagnosticsText,
+  gateFor,
+  hasPermission,
+  listAdmins,
+  newConfirm,
+  normalizePermissions,
+  readSwitches,
+  recentUsers,
+  removeAdmin,
+  setAdminPermissions,
+  syncStatus,
+  takeConfirm,
+} from './admin.js';
 
 const PAGE = 12;
 const MEMBER_COMMAND_LIMIT = 10;
@@ -79,6 +97,7 @@ export const SETTING_SHORT = {
   dedupe_scope: 'ds',
   army_average: 'aa',
   task_own_link_counts: 'ol',
+  trial_mode: 'tm',
   silent_members: 'sm',
   silent_admins: 'sa',
   silent_everyone: 'se',
@@ -221,6 +240,11 @@ async function currentSettings(db) {
 function settingNext(key, value) {
   if (key === 'dedupe_scope') return value === 'all' ? 'month' : 'all';
   if (key === 'army_average') return value === 'mean_of_members' ? 'overall' : 'mean_of_members';
+  if (key === 'log_retention_days') {
+    const values = ['7', '14', '30', '60', '90'];
+    const index = values.indexOf(String(value));
+    return values[(index + 1) % values.length];
+  }
   if (typeof value === 'boolean') return value ? 'false' : 'true';
   return value === 'true' ? 'false' : 'true';
 }
@@ -1419,6 +1443,7 @@ function adminHelp() {
 /uncomplete @user|id &lt;task-link&gt; [reason]
 /duplicates   /override &lt;reply-link&gt; [reason]
 /unrecognised   /unclassified
+/admin   admin management menu (sync, diagnostics, switches, panic, admins)
 /report [range]   /settings   /status   /backup   /retryfailed
 /setchat &lt;supergroup-id&gt;
 /topics   /maptopic &lt;topic&gt; &lt;Army&gt;   /setters
@@ -1455,10 +1480,723 @@ async function adminCheckDeleted(db, message, args, ctx) {
   });
 }
 
-async function handleAdminCommand(db, message, parsed, ctx) {
+// ---------------- Admin management menu (super admin and permitted admins) ----------------
+
+function onOff(value) {
+  return value ? 'on' : 'off';
+}
+
+function adminHomeScreen(record, ctx, settings) {
+  const switches = ctx.policy?.switches ?? readSwitches(settings);
+  const rows = [];
+  if (hasPermission(record, 'data')) {
+    rows.push([{ text: 'Sync status', callback_data: 'ad:sync' }]);
+  }
+  if (hasPermission(record, 'settings')) {
+    rows.push([{ text: 'Diagnostics', callback_data: 'ad:diag' }]);
+    rows.push([{ text: 'Switches', callback_data: 'ad:switches' }]);
+    rows.push([
+      { text: 'Silence everyone', callback_data: 'ad:panic' },
+      { text: 'Restore replies', callback_data: 'ad:restore' },
+    ]);
+  }
+  if (record.role === 'super_admin') {
+    rows.push([{ text: 'Admins', callback_data: 'ad:admins' }]);
+  }
+  rows.push([{ text: 'Main menu', callback_data: 'k:h' }]);
+  const lines = [
+    '<b>Admin management</b>',
+    `<pre>Role: ${escapeHtml(record.role)}
+Source: ${escapeHtml(record.source)}
+Permissions: ${escapeHtml(record.permissions || 'none')}
+silent_members: ${onOff(switches.members)}
+silent_admins: ${onOff(switches.admins)}
+silent_everyone: ${onOff(switches.everyone)}
+trial_mode: ${onOff(settings.trial_mode)}
+chat_messages_enabled: ${onOff(settings.chat_messages_enabled)}</pre>`,
+  ];
+  if (rows.length === 1) lines.push('No sections are available for your permissions.');
+  lines.push('Only the super admin can add, remove or change admins.');
+  return { text: lines.join('\n'), keyboard: rows };
+}
+
+async function adminRecordFor(db, userId, ctx) {
+  return adminRecord(db, userId, {
+    superAdminId: ctx.policy?.superAdminId ?? null,
+    adminIds: ctx.adminIds ?? [],
+  });
+}
+
+async function sendAdminHome(db, chatId, record, ctx, dedupeKey, settings = null) {
+  const current = settings ?? await currentSettings(db);
+  const screen = adminHomeScreen(record, ctx, current);
+  await send(db, {
+    chatId, text: screen.text, keyboard: screen.keyboard, dedupeKey, now: ctx.now,
+  });
+}
+
+function confirmPrompt(text, token) {
+  return {
+    text,
+    keyboard: [[
+      { text: 'Yes, do it', callback_data: `ad:yes:${token}` },
+      { text: 'Cancel', callback_data: 'ad:no' },
+    ]],
+  };
+}
+
+async function sendConfirm(db, chatId, text, action, record, ctx, dedupeKey) {
+  const made = await newConfirm(db, {
+    userId: record.userId, action, now: ctx.now,
+  });
+  if (!made.ok) {
+    await send(db, {
+      chatId,
+      text: `Could not create a confirm step: ${escapeHtml(made.reason)}.`,
+      dedupeKey: `${dedupeKey}:schema`,
+      now: ctx.now,
+    });
+    return false;
+  }
+  const prompt = confirmPrompt(`${text}\nThis expires in 5 minutes and works once.`, made.id);
+  await send(db, {
+    chatId, text: prompt.text, keyboard: prompt.keyboard, dedupeKey, now: ctx.now,
+  });
+  return true;
+}
+
+async function sendAdminList(db, chatId, record, ctx, dedupeKey) {
+  if (record.role !== 'super_admin') {
+    await send(db, {
+      chatId, text: 'Only the super admin can manage admins.', dedupeKey, now: ctx.now,
+    });
+    return;
+  }
+  const listed = await listAdmins(db, {
+    superAdminId: ctx.policy?.superAdminId ?? null,
+    adminIds: ctx.adminIds ?? [],
+  });
+  const lines = ['<b>Admins</b>'];
+  if (listed.rows.length === 0) lines.push('No admins found.');
+  for (const row of listed.rows) {
+    lines.push(`${escapeHtml(row.role)} ${row.userId} — ${escapeHtml(row.source)} — ${escapeHtml(row.permissions || 'none')}${row.locked ? ' — locked' : ''}`);
+  }
+  if (listed.schemaPending) lines.push(SCHEMA_PENDING);
+  const rows = listed.rows.map((row) => [{
+    text: `${row.userId}${row.locked ? ' (locked)' : ''}`,
+    callback_data: `ad:card:${row.userId}`,
+  }]);
+  rows.push([{ text: 'Add admin', callback_data: 'ad:add' }]);
+  rows.push([{ text: 'Back', callback_data: 'ad:home' }]);
+  await send(db, {
+    chatId, text: lines.join('\n'), keyboard: rows, dedupeKey, now: ctx.now,
+  });
+}
+
+async function sendAdminCard(db, chatId, record, ctx, targetId, dedupeKey) {
+  if (record.role !== 'super_admin') {
+    await send(db, {
+      chatId, text: 'Only the super admin can manage admins.', dedupeKey, now: ctx.now,
+    });
+    return;
+  }
+  const target = await adminRecordFor(db, targetId, ctx);
+  if (!target) {
+    await send(db, {
+      chatId, text: 'That user is not an admin.', dedupeKey, now: ctx.now,
+    });
+    return;
+  }
+  const lines = [
+    `<b>Admin ${target.userId}</b>`,
+    `<pre>Role: ${escapeHtml(target.role)}
+Source: ${escapeHtml(target.source)}
+Permissions: ${escapeHtml(target.permissions || 'none')}
+Locked: ${target.locked ? 'yes' : 'no'}</pre>`,
+  ];
+  if (target.locked) lines.push('Environment admins cannot be removed or demoted through the bot.');
+  const rows = [];
+  if (!target.locked) {
+    rows.push([{ text: 'Remove admin', callback_data: `ad:rm:${target.userId}` }]);
+  }
+  for (const permission of PERMISSIONS) {
+    const on = normalizePermissions(target.permissions).split(',').includes(permission);
+    rows.push([{
+      text: `${permission}: ${on ? 'on' : 'off'}`,
+      callback_data: `ad:perm:${target.userId}:${permission}`,
+    }]);
+  }
+  rows.push([{ text: 'Back to admins', callback_data: 'ad:admins' }]);
+  await send(db, {
+    chatId, text: lines.join('\n'), keyboard: rows, dedupeKey, now: ctx.now,
+  });
+}
+
+async function sendSwitches(db, chatId, record, ctx, dedupeKey) {
+  if (!hasPermission(record, 'settings')) {
+    await send(db, {
+      chatId, text: 'You do not have the settings permission.', dedupeKey, now: ctx.now,
+    });
+    return;
+  }
+  const settings = await currentSettings(db);
+  const switches = readSwitches(settings);
+  await send(db, {
+    chatId,
+    text: `<b>Switches</b>
+<pre>trial_mode = ${onOff(settings.trial_mode)}
+chat_messages_enabled = ${onOff(settings.chat_messages_enabled)}
+silent_members = ${onOff(switches.members)}
+silent_admins = ${onOff(switches.admins)}
+silent_everyone = ${onOff(switches.everyone)}</pre>
+Each change asks for confirmation.`,
+    keyboard: [
+      [{ text: `Trial mode: ${onOff(settings.trial_mode)}`, callback_data: 'ad:sw:trial_mode' }],
+      [{ text: `Group messages: ${onOff(settings.chat_messages_enabled)}`, callback_data: 'ad:sw:chat_messages_enabled' }],
+      [{ text: 'Back', callback_data: 'ad:home' }],
+    ],
+    dedupeKey,
+    now: ctx.now,
+  });
+}
+
+async function toggleAdminPermission(db, chatId, record, ctx, targetId, permission, dedupeKey) {
+  if (record.role !== 'super_admin') {
+    await send(db, {
+      chatId, text: 'Only the super admin can change permissions.', dedupeKey, now: ctx.now,
+    });
+    return;
+  }
+  const allowed = PERMISSIONS;
+  if (!allowed.includes(permission)) {
+    await send(db, {
+      chatId, text: 'Unknown permission group.', dedupeKey, now: ctx.now,
+    });
+    return;
+  }
+  const target = await adminRecordFor(db, targetId, ctx);
+  if (!target) {
+    await send(db, {
+      chatId, text: 'That user is not an admin.', dedupeKey, now: ctx.now,
+    });
+    return;
+  }
+  if (target.locked) {
+    await send(db, {
+      chatId, text: 'Environment admins are locked.', dedupeKey, now: ctx.now,
+    });
+    return;
+  }
+  const before = normalizePermissions(target.permissions);
+  const set = new Set(before.split(',').filter(Boolean));
+  if (set.has(permission)) set.delete(permission);
+  else set.add(permission);
+  const after = normalizePermissions([...set]);
+  const result = await setAdminPermissions(db, {
+    userId: targetId,
+    permissions: after,
+    superAdminId: ctx.policy?.superAdminId ?? null,
+    adminIds: ctx.adminIds ?? [],
+  });
+  if (!result.ok) {
+    await send(db, {
+      chatId,
+      text: `Could not change permissions: ${escapeHtml(result.reason)}.`,
+      dedupeKey,
+      now: ctx.now,
+    });
+    return;
+  }
+  await appendAudit(db, {
+    actorUserId: record.userId,
+    action: 'change_admin_permissions',
+    targetType: 'admin',
+    targetId: String(targetId),
+    reason: null,
+    details: { before, after },
+    at: ctx.now,
+  });
+  await sendAdminCard(db, chatId, record, ctx, targetId, dedupeKey);
+}
+
+async function adminManagementCommand(db, message, args, ctx, gate) {
+  const chatId = message.chat.id;
+  const record = await adminRecordFor(db, message.from.id, ctx);
+  const dedupe = (suffix = '') => `cmd:${chatId}:${message.message_id}:admin${suffix}`;
+  if (!ctx.policy?.superAdminId) {
+    await send(db, {
+      chatId,
+      text: 'Admin management is disabled: SUPER_ADMIN_ID is not set (or invalid). Set it, then redeploy.',
+      dedupeKey: dedupe(':disabled'),
+      now: ctx.now,
+    });
+    return;
+  }
+  if (!record) {
+    await send(db, {
+      chatId, text: 'Admin management is available to admins only.', dedupeKey: dedupe(':denied'), now: ctx.now,
+    });
+    return;
+  }
+  const action = String(args[0] ?? '').toLowerCase();
+  if (!action || action === 'home' || action === 'menu') {
+    await sendAdminHome(db, chatId, record, ctx, dedupe(':home'));
+    return;
+  }
+  if (action === 'sync') {
+    if (!hasPermission(record, 'data')) {
+      await send(db, { chatId, text: 'You do not have the data permission.', dedupeKey: dedupe(':denied'), now: ctx.now });
+      return;
+    }
+    const status = await syncStatus(db, { now: ctx.now, telegram: ctx.telegram });
+    await send(db, {
+      chatId,
+      text: status.text,
+      keyboard: [[{ text: 'Back', callback_data: 'ad:home' }]],
+      dedupeKey: dedupe(':sync'),
+      now: ctx.now,
+    });
+    return;
+  }
+  if (action === 'diagnostics' || action === 'diag') {
+    if (!hasPermission(record, 'settings')) {
+      await send(db, { chatId, text: 'You do not have the settings permission.', dedupeKey: dedupe(':denied'), now: ctx.now });
+      return;
+    }
+    const settings = await currentSettings(db);
+    await send(db, {
+      chatId,
+      text: diagnosticsText({ gate, policy: ctx.policy, settings }),
+      keyboard: [[{ text: 'Back', callback_data: 'ad:home' }]],
+      dedupeKey: dedupe(':diag'),
+      now: ctx.now,
+    });
+    return;
+  }
+  if (action === 'switches') {
+    await sendSwitches(db, chatId, record, ctx, dedupe(':switches'));
+    return;
+  }
+  if (action === 'panic' || action === 'restore') {
+    if (!hasPermission(record, 'settings')) {
+      await send(db, { chatId, text: 'You do not have the settings permission.', dedupeKey: dedupe(':denied'), now: ctx.now });
+      return;
+    }
+    await sendConfirm(
+      db, chatId,
+      action === 'panic'
+        ? 'Silence everyone? Members and admins will get no reply; the super admin still does.'
+        : 'Restore replies? The member and admin switches will be turned off.',
+      action, record, ctx, dedupe(`:${action}`),
+    );
+    return;
+  }
+  if (action === 'admins' || action === 'list') {
+    await sendAdminList(db, chatId, record, ctx, dedupe(':admins'));
+    return;
+  }
+  if (action === 'add') {
+    if (record.role !== 'super_admin') {
+      await send(db, { chatId, text: 'Only the super admin can add admins.', dedupeKey: dedupe(':denied'), now: ctx.now });
+      return;
+    }
+    const id = args[1];
+    if (id) {
+      const result = await addAdmin(db, {
+        userId: id,
+        permissions: args.slice(2).join(',') || ALL_PERMISSIONS,
+        addedBy: record.userId,
+        now: ctx.now,
+        superAdminId: ctx.policy?.superAdminId ?? null,
+        adminIds: ctx.adminIds ?? [],
+      });
+      if (result.ok) {
+        await appendAudit(db, {
+          actorUserId: record.userId,
+          action: 'add_admin',
+          targetType: 'admin',
+          targetId: String(result.userId),
+          reason: null,
+          details: { before: null, after: { permissions: result.permissions } },
+          at: ctx.now,
+        });
+      }
+      await send(db, {
+        chatId,
+        text: result.ok
+          ? `Added admin ${result.userId} with permissions: ${escapeHtml(result.permissions)}.`
+          : `Could not add admin: ${escapeHtml(result.reason)}.`,
+        dedupeKey: dedupe(':add:result'),
+        now: ctx.now,
+      });
+      if (result.ok) await sendAdminList(db, chatId, record, ctx, dedupe(':add:list'));
+      return;
+    }
+    const users = await recentUsers(db, { limit: 6 });
+    const rows = users.map((user) => [{
+      text: `${user.label} (${user.id})`,
+      callback_data: `ad:add:${user.id}`,
+    }]);
+    rows.push([{ text: 'Back', callback_data: 'ad:admins' }]);
+    await send(db, {
+      chatId,
+      text: `<b>Add admin</b>
+Use <code>/admin add &lt;id&gt; [permissions]</code> or tap a known user.
+Permissions: ${PERMISSIONS.join(', ')}. The default is all of them.`,
+      keyboard: rows,
+      dedupeKey: dedupe(':add'),
+      now: ctx.now,
+    });
+    return;
+  }
+  if (action === 'permissions' || action === 'perm') {
+    if (record.role !== 'super_admin') {
+      await send(db, { chatId, text: 'Only the super admin can change permissions.', dedupeKey: dedupe(':denied'), now: ctx.now });
+      return;
+    }
+    const targetId = args[1];
+    const permissions = args.slice(2).join(',');
+    const before = await adminRecordFor(db, targetId, ctx);
+    const result = await setAdminPermissions(db, {
+      userId: targetId,
+      permissions,
+      superAdminId: ctx.policy?.superAdminId ?? null,
+      adminIds: ctx.adminIds ?? [],
+    });
+    if (result.ok) {
+      await appendAudit(db, {
+        actorUserId: record.userId,
+        action: 'change_admin_permissions',
+        targetType: 'admin',
+        targetId: String(result.userId),
+        reason: null,
+        details: { before: before?.permissions ?? null, after: result.permissions },
+        at: ctx.now,
+      });
+    }
+    await send(db, {
+      chatId,
+      text: result.ok
+        ? `Admin ${result.userId} permissions: ${escapeHtml(result.permissions || 'none')}.`
+        : `Could not change permissions: ${escapeHtml(result.reason)}.`,
+      dedupeKey: dedupe(':perm'),
+      now: ctx.now,
+    });
+    return;
+  }
+  if (action === 'remove' || action === 'rm') {
+    if (record.role !== 'super_admin') {
+      await send(db, { chatId, text: 'Only the super admin can remove admins.', dedupeKey: dedupe(':denied'), now: ctx.now });
+      return;
+    }
+    const targetId = Number(args[1]);
+    const target = await adminRecordFor(db, targetId, ctx);
+    if (!target || target.locked) {
+      await send(db, {
+        chatId,
+        text: !target ? 'That user is not an admin.' : 'Environment admins are locked.',
+        dedupeKey: dedupe(':rm:locked'),
+        now: ctx.now,
+      });
+      return;
+    }
+    await sendConfirm(
+      db, chatId, `Remove admin ${target.userId}?`,
+      `remove_admin:${target.userId}`, record, ctx, dedupe(':rm'),
+    );
+    return;
+  }
+  await send(db, {
+    chatId,
+    text: 'Use /admin, /admin sync, /admin diagnostics, /admin switches, /admin panic, /admin restore, /admin admins, /admin add <id> [permissions], /admin permissions <id> <groups>, /admin remove <id>.',
+    dedupeKey: dedupe(':usage'),
+    now: ctx.now,
+  });
+}
+
+async function applyAdminConfirm(db, record, action, ctx, chatId, dedupeKey) {
+  if (action === 'panic' || action === 'restore') {
+    if (!hasPermission(record, 'settings')) return 'You do not have the settings permission.';
+    const before = await currentSettings(db);
+    const next = action === 'panic'
+      ? { silent_members: 'true', silent_admins: 'true', silent_everyone: 'true' }
+      : { silent_members: 'false', silent_admins: 'false', silent_everyone: 'false' };
+    for (const [key, value] of Object.entries(next)) await writeSetting(db, key, value);
+    await appendAudit(db, {
+      actorUserId: record.userId,
+      action: action === 'panic' ? 'panic_silence' : 'restore_replies',
+      targetType: 'setting',
+      targetId: 'silent_*',
+      reason: null,
+      details: {
+        before: {
+          silent_members: before.silent_members,
+          silent_admins: before.silent_admins,
+          silent_everyone: before.silent_everyone,
+        },
+        after: next,
+      },
+      at: ctx.now,
+    });
+    return action === 'panic'
+      ? 'Everyone except the super admin is now silent. Use Restore replies to undo.'
+      : 'Replies are restored.';
+  }
+  if (action.startsWith('switch:')) {
+    if (!hasPermission(record, 'settings')) return 'You do not have the settings permission.';
+    const [, key, value] = action.split(':');
+    if (!['trial_mode', 'chat_messages_enabled'].includes(key)
+      || !['true', 'false'].includes(value)) return 'Unknown switch.';
+    const before = await currentSettings(db);
+    await writeSetting(db, key, value);
+    await appendAudit(db, {
+      actorUserId: record.userId,
+      action: 'change_setting',
+      targetType: 'setting',
+      targetId: key,
+      reason: null,
+      details: { before: before[key], after: value },
+      at: ctx.now,
+    });
+    return `${key} = ${value}.`;
+  }
+  if (action.startsWith('remove_admin:')) {
+    if (record.role !== 'super_admin') return 'Only the super admin can remove admins.';
+    const targetId = Number(action.split(':')[1]);
+    const before = await adminRecordFor(db, targetId, ctx);
+    if (!before) return 'That user is not an admin.';
+    if (before.locked) return 'Environment admins are locked.';
+    const result = await removeAdmin(db, {
+      userId: targetId,
+      superAdminId: ctx.policy?.superAdminId ?? null,
+      adminIds: ctx.adminIds ?? [],
+    });
+    if (!result.ok) return `Could not remove admin: ${result.reason}.`;
+    await appendAudit(db, {
+      actorUserId: record.userId,
+      action: 'remove_admin',
+      targetType: 'admin',
+      targetId: String(targetId),
+      reason: null,
+      details: { before: { permissions: before.permissions, source: before.source } },
+      at: ctx.now,
+    });
+    return `Removed admin ${targetId}.`;
+  }
+  return 'Unknown confirm action.';
+}
+
+async function handleAdminCallback(db, callback, parts, ctx, gate) {
+  const userId = callback.from?.id;
+  const chatId = callback.message?.chat?.id ?? userId;
+  const record = await adminRecordFor(db, userId, ctx);
+  const answer = (text) => answerCallback(db, callback.id, text, ctx.now);
+  if (!ctx.policy?.superAdminId) {
+    await answer('Admin management is disabled: SUPER_ADMIN_ID is not set.');
+    return;
+  }
+  if (!record) {
+    await answer('Not available.');
+    return;
+  }
+  const [section, a, b] = parts;
+  const dedupe = (suffix) => `ad:${callback.id}:${suffix}`;
+  if (!section || section === 'home') {
+    await sendAdminHome(db, chatId, record, ctx, dedupe('home'));
+    await answer(undefined);
+    return;
+  }
+  if (section === 'sync') {
+    if (!hasPermission(record, 'data')) {
+      await answer('Not allowed.');
+      return;
+    }
+    const status = await syncStatus(db, { now: ctx.now, telegram: ctx.telegram });
+    await send(db, {
+      chatId,
+      text: status.text,
+      keyboard: [[{ text: 'Back', callback_data: 'ad:home' }]],
+      dedupeKey: dedupe('sync'),
+      now: ctx.now,
+    });
+    await answer(status.ok ? 'Up to date' : 'Needs attention');
+    return;
+  }
+  if (section === 'diag') {
+    if (!hasPermission(record, 'settings')) {
+      await answer('Not allowed.');
+      return;
+    }
+    const settings = await currentSettings(db);
+    await send(db, {
+      chatId,
+      text: diagnosticsText({ gate, policy: ctx.policy, settings }),
+      keyboard: [[{ text: 'Back', callback_data: 'ad:home' }]],
+      dedupeKey: dedupe('diag'),
+      now: ctx.now,
+    });
+    await answer(undefined);
+    return;
+  }
+  if (section === 'switches') {
+    await sendSwitches(db, chatId, record, ctx, dedupe('switches'));
+    await answer(undefined);
+    return;
+  }
+  if (section === 'sw') {
+    if (!hasPermission(record, 'settings')) {
+      await answer('Not allowed.');
+      return;
+    }
+    const key = a;
+    if (!['trial_mode', 'chat_messages_enabled'].includes(key)) {
+      await answer('Unknown switch.');
+      return;
+    }
+    const settings = await currentSettings(db);
+    const next = settings[key] ? 'false' : 'true';
+    await sendConfirm(
+      db, chatId,
+      `Set ${key} to ${next}?`,
+      `switch:${key}:${next}`, record, ctx, dedupe(`sw:${key}`),
+    );
+    await answer(undefined);
+    return;
+  }
+  if (section === 'panic' || section === 'restore') {
+    if (!hasPermission(record, 'settings')) {
+      await answer('Not allowed.');
+      return;
+    }
+    await sendConfirm(
+      db, chatId,
+      section === 'panic'
+        ? 'Silence everyone? Members and admins will get no reply; the super admin still does.'
+        : 'Restore replies? The member and admin switches will be turned off.',
+      section, record, ctx, dedupe(section),
+    );
+    await answer(undefined);
+    return;
+  }
+  if (section === 'yes') {
+    const token = a;
+    const taken = await takeConfirm(db, { id: token, userId: record.userId, now: ctx.now });
+    if (!taken.ok) {
+      const say = taken.reason === 'expired'
+        ? 'This confirm step expired.'
+        : taken.reason === 'used'
+          ? 'Already applied.'
+          : taken.reason === 'not_yours'
+            ? 'That confirm step belongs to someone else.'
+            : `Could not confirm: ${taken.reason}.`;
+      await answer(say);
+      return;
+    }
+    const result = await applyAdminConfirm(db, record, taken.action, ctx, chatId, dedupe('yes'));
+    await send(db, {
+      chatId,
+      text: escapeHtml(result),
+      keyboard: [[{ text: 'Admin management', callback_data: 'ad:home' }]],
+      dedupeKey: dedupe('yes:result'),
+      now: ctx.now,
+    });
+    await answer('Done.');
+    return;
+  }
+  if (section === 'no') {
+    await answer('Cancelled.');
+    return;
+  }
+  if (section === 'admins') {
+    await sendAdminList(db, chatId, record, ctx, dedupe('admins'));
+    await answer(undefined);
+    return;
+  }
+  if (section === 'card') {
+    await sendAdminCard(db, chatId, record, ctx, Number(a), dedupe(`card:${a}`));
+    await answer(undefined);
+    return;
+  }
+  if (section === 'add') {
+    if (record.role !== 'super_admin') {
+      await answer('Not allowed.');
+      return;
+    }
+    if (a) {
+      const result = await addAdmin(db, {
+        userId: a,
+        permissions: ALL_PERMISSIONS,
+        addedBy: record.userId,
+        now: ctx.now,
+        superAdminId: ctx.policy?.superAdminId ?? null,
+        adminIds: ctx.adminIds ?? [],
+      });
+      if (result.ok) {
+        await appendAudit(db, {
+          actorUserId: record.userId,
+          action: 'add_admin',
+          targetType: 'admin',
+          targetId: String(result.userId),
+          reason: null,
+          details: { before: null, after: { permissions: result.permissions } },
+          at: ctx.now,
+        });
+        await answer('Added.');
+      } else {
+        await answer(result.reason === 'already_admin' ? 'Already an admin.' : `Failed: ${result.reason}`);
+      }
+      await sendAdminCard(db, chatId, record, ctx, Number(a), dedupe(`add:${a}`));
+      return;
+    }
+    const users = await recentUsers(db, { limit: 6 });
+    const rows = users.map((user) => [{
+      text: `${user.label} (${user.id})`,
+      callback_data: `ad:add:${user.id}`,
+    }]);
+    rows.push([{ text: 'Back', callback_data: 'ad:admins' }]);
+    await send(db, {
+      chatId,
+      text: `<b>Add admin</b>
+Use <code>/admin add &lt;id&gt; [permissions]</code> or tap a known user.
+Permissions: ${PERMISSIONS.join(', ')}. The default is all of them.`,
+      keyboard: rows,
+      dedupeKey: dedupe('add'),
+      now: ctx.now,
+    });
+    await answer(undefined);
+    return;
+  }
+  if (section === 'rm') {
+    if (record.role !== 'super_admin') {
+      await answer('Not allowed.');
+      return;
+    }
+    const target = await adminRecordFor(db, Number(a), ctx);
+    if (!target || target.locked) {
+      await answer(!target ? 'Not an admin.' : 'Locked.');
+      return;
+    }
+    await sendConfirm(
+      db, chatId, `Remove admin ${target.userId}?`,
+      `remove_admin:${target.userId}`, record, ctx, dedupe(`rm:${a}`),
+    );
+    await answer(undefined);
+    return;
+  }
+  if (section === 'perm') {
+    await toggleAdminPermission(db, chatId, record, ctx, Number(a), b, dedupe(`perm:${a}:${b}`));
+    await answer('Changed.');
+    return;
+  }
+  await answer('Not available.');
+}
+
+async function handleAdminCommand(db, message, parsed, ctx, gate) {
   const { args } = parsed;
   switch (parsed.command) {
     case 'admin':
+      await adminManagementCommand(db, message, args, ctx, gate);
+      return true;
     case 'help':
       await send(db, {
         chatId: message.chat.id, text: adminHelp(),
@@ -1607,7 +2345,7 @@ export async function handlePrivateCommand(db, message, ctx) {
   }
 
   if (admin && (parsed.command === 'start' || parsed.command === 'menu')) {
-    const screen = menuHome();
+    const screen = menuHome(Boolean(ctx.policy?.superAdminId));
     await send(db, {
       chatId: message.chat.id, text: screen.text, keyboard: screen.keyboard,
       dedupeKey: `cmd:${message.chat.id}:${message.message_id}:menu`, now: ctx.now,
@@ -1666,7 +2404,7 @@ export async function handlePrivateCommand(db, message, ctx) {
     return false;
   }
   if (!adminCommands.has(parsed.command) && parsed.command !== 'score') return false;
-  return handleAdminCommand(db, message, parsed, ctx);
+  return handleAdminCommand(db, message, parsed, ctx, gate);
 }
 
 /**
@@ -1823,14 +2561,16 @@ function menuNav(backData) {
   return row;
 }
 
-function menuHome() {
+function menuHome(adminManagement = true) {
+  const rows = [
+    [{ text: 'Member scores', callback_data: 'k:s' }],
+    [{ text: 'Member management', callback_data: 'k:g' }],
+    [{ text: 'Task management', callback_data: 'k:q' }],
+  ];
+  if (adminManagement) rows.push([{ text: 'Admin management', callback_data: 'ad:home' }]);
   return {
     text: '<b>Admin menu</b>\nChoose what you want to do.',
-    keyboard: [
-      [{ text: 'Member scores', callback_data: 'k:s' }],
-      [{ text: 'Member management', callback_data: 'k:g' }],
-      [{ text: 'Task management', callback_data: 'k:q' }],
-    ],
+    keyboard: rows,
   };
 }
 
@@ -1998,7 +2738,7 @@ To link a member to a new Telegram id use /relink @username newId.`;
 async function menuScreen(db, parts, ctx) {
   const [screen, a, b, c] = parts;
   switch (screen) {
-    case 'h': return menuHome();
+    case 'h': return menuHome(Boolean(ctx.policy?.superAdminId));
     case 's': return menuArmyScreen(db);
     case 't': return menuTimeframeScreen(db, Number(a));
     case 'r': return menuScoreScreen(db, Number(a), b, Number(c) || 1, ctx);
@@ -2051,6 +2791,11 @@ export async function handleCallback(db, callback, ctx) {
   const [action, ...parts] = data.split(':');
   const chatId = callback.message?.chat?.id;
 
+  if (action === 'ad') {
+    await handleAdminCallback(db, callback, parts, ctx, gate);
+    return;
+  }
+
   if (action === 'k') {
     const screen = await menuScreen(db, parts, ctx);
     if (!screen) {
@@ -2069,8 +2814,10 @@ export async function handleCallback(db, callback, ctx) {
       await answerCallback(db, callback.id, 'Unknown setting.', ctx.now);
       return;
     }
+    let previous = null;
     try {
       const settings = await currentSettings(db);
+      previous = settings[key];
       if (String(settings[key]) === String(value)) {
         await answerCallback(db, callback.id, 'No change.', ctx.now);
         return;
@@ -2082,7 +2829,8 @@ export async function handleCallback(db, callback, ctx) {
     }
     await appendAudit(db, {
       actorUserId: userId, action: 'change_setting', targetType: 'setting',
-      targetId: key, reason: null, details: { value }, at: ctx.now,
+      targetId: key, reason: null,
+      details: { before: previous, after: value }, at: ctx.now,
     });
     await editSettingsMessage(db, callback, key, value, ctx);
     await answerCallback(db, callback.id, `${key} = ${value}`, ctx.now);
