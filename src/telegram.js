@@ -100,11 +100,13 @@ export function makeTelegram(token, fetchImpl = globalThis.fetch) {
       };
     },
 
-    async sendDocument(chatId, filename, content, { caption = null } = {}) {
+    async sendDocument(chatId, filename, content, {
+      caption = null, mime = 'application/json',
+    } = {}) {
       const form = new FormData();
       form.append('chat_id', String(chatId));
       if (caption) form.append('caption', caption);
-      form.append('document', new Blob([content], { type: 'application/json' }), filename);
+      form.append('document', new Blob([content], { type: mime }), filename);
       const response = await fetchImpl(`https://api.telegram.org/bot${token}/sendDocument`, {
         method: 'POST',
         body: form,

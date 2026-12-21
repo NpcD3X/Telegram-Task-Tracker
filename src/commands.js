@@ -72,6 +72,9 @@ import {
   activityView,
   addAdmin,
   adminRecord,
+  auditView,
+  dataChecks,
+  failedOutboxView,
   diagnosticsText,
   gateFor,
   hasPermission,
@@ -1450,6 +1453,8 @@ function adminHelp() {
 /admin   admin management menu (sync, diagnostics, switches, panic, admins, logs)
 /admin logs [all|members|admins|denied|silenced] [page]
 /admin logs user &lt;id&gt;   /admin usage
+/admin checks   /admin failed   /admin retry   /admin impact [page]
+/admin export   /admin audit [page]
 /report [range]   /settings   /status   /backup   /retryfailed
 /setchat &lt;supergroup-id&gt;
 /topics   /maptopic &lt;topic&gt; &lt;Army&gt;   /setters
@@ -1497,6 +1502,14 @@ function adminHomeScreen(record, ctx, settings) {
   const rows = [];
   if (hasPermission(record, 'data')) {
     rows.push([{ text: 'Sync status', callback_data: 'ad:sync' }]);
+    rows.push([
+      { text: 'Data checks', callback_data: 'ad:checks' },
+      { text: 'Failed & outbox', callback_data: 'ad:failed' },
+    ]);
+    rows.push([{ text: 'Impact', callback_data: 'ad:impact:1' }]);
+  }
+  if (record.role === 'super_admin') {
+    rows.push([{ text: 'Export members CSV', callback_data: 'ad:export' }]);
   }
   if (hasPermission(record, 'settings')) {
     rows.push([{ text: 'Diagnostics', callback_data: 'ad:diag' }]);
@@ -1507,6 +1520,7 @@ function adminHomeScreen(record, ctx, settings) {
     ]);
   }
   if (record.role === 'super_admin') {
+    rows.push([{ text: 'Audit log', callback_data: 'ad:audit:1' }]);
     rows.push([{ text: 'Logs', callback_data: 'ad:logs' }]);
     rows.push([{ text: 'Admins', callback_data: 'ad:admins' }]);
   }
@@ -1720,6 +1734,133 @@ async function sendUsage(db, chatId, record, ctx, dedupeKey) {
   });
 }
 
+async function sendChecks(db, chatId, record, ctx, dedupeKey) {
+  if (!hasPermission(record, 'data')) {
+    await send(db, { chatId, text: 'You do not have the data permission.', dedupeKey, now: ctx.now });
+    return;
+  }
+  const checks = await dataChecks(db);
+  await send(db, {
+    chatId,
+    text: `${checks.text}\nRun the deleted-task check for yesterday and today?`,
+    keyboard: [
+      [{ text: 'Run deleted-task check', callback_data: 'ad:deleted' }],
+      [{ text: 'Back', callback_data: 'ad:home' }],
+    ],
+    dedupeKey,
+    now: ctx.now,
+  });
+}
+
+async function sendFailedOutbox(db, chatId, record, ctx, dedupeKey) {
+  if (!hasPermission(record, 'data')) {
+    await send(db, { chatId, text: 'You do not have the data permission.', dedupeKey, now: ctx.now });
+    return;
+  }
+  const view = await failedOutboxView(db);
+  await send(db, {
+    chatId,
+    text: view.text,
+    keyboard: [
+      [{ text: 'Retry failed updates', callback_data: 'ad:retry' }],
+      [{ text: 'Back', callback_data: 'ad:home' }],
+    ],
+    dedupeKey,
+    now: ctx.now,
+  });
+}
+
+async function sendImpact(db, chatId, record, ctx, page, dedupeKey) {
+  if (!hasPermission(record, 'data')) {
+    await send(db, { chatId, text: 'You do not have the data permission.', dedupeKey, now: ctx.now });
+    return;
+  }
+  const range = parseRange('this month', ctx.now);
+  const armies = await listArmies(db);
+  const members = [];
+  const armyTotals = [];
+  for (const army of armies) {
+    const rows = await getScoreRows(db, {
+      armyId: army.id,
+      startDay: range.startDay,
+      endDayExclusive: range.endDayExclusive,
+      settings: ctx.settings,
+    });
+    const counted = rows.reduce((sum, row) => sum + Number(row.counted ?? 0), 0);
+    const eligible = rows.reduce((sum, row) => sum + Number(row.eligible ?? 0), 0);
+    armyTotals.push({ name: army.name, counted, eligible });
+    for (const row of rows) {
+      members.push({
+        name: displayName(row),
+        army: army.name,
+        counted: Number(row.counted ?? 0),
+        eligible: Number(row.eligible ?? 0),
+      });
+    }
+  }
+  members.sort((left, right) => (
+    right.counted - left.counted
+    || left.name.localeCompare(right.name)
+    || left.army.localeCompare(right.army)
+  ));
+  const pageSize = 10;
+  const pages = Math.max(1, Math.ceil(members.length / pageSize));
+  const current = Math.min(Math.max(1, Number(page) || 1), pages);
+  const slice = members.slice((current - 1) * pageSize, current * pageSize);
+  const lines = [
+    `<b>Impact — ${escapeHtml(range.label)}</b>`,
+    `<pre>${escapeHtml(armyTotals.map((army) => `${army.name}: ${formatScore(army.counted, army.eligible)}`).join('\n'))}</pre>`,
+  ];
+  if (slice.length === 0) {
+    lines.push('No member contributions in this range.');
+  } else {
+    lines.push(`<pre>${escapeHtml(slice.map((row) => `${row.name} · ${row.army} · ${formatScore(row.counted, row.eligible)}`).join('\n'))}</pre>`);
+  }
+  lines.push(`Members: ${members.length} · Page ${current}/${pages}`);
+  const keyboardRows = [];
+  if (pages > 1) {
+    const nav = [];
+    if (current > 1) nav.push({ text: 'Prev', callback_data: `ad:impact:${current - 1}` });
+    if (current < pages) nav.push({ text: 'Next', callback_data: `ad:impact:${current + 1}` });
+    keyboardRows.push(nav);
+  }
+  keyboardRows.push([{ text: 'Back', callback_data: 'ad:home' }]);
+  await send(db, {
+    chatId, text: lines.join('\n'), keyboard: keyboardRows, dedupeKey, now: ctx.now,
+  });
+}
+
+async function sendAudit(db, chatId, record, ctx, page, dedupeKey) {
+  if (record.role !== 'super_admin') {
+    await send(db, { chatId, text: 'Only the super admin can read the audit log.', dedupeKey, now: ctx.now });
+    return;
+  }
+  const view = await auditView(db, { page });
+  const keyboardRows = [];
+  if (view.pages > 1) {
+    const nav = [];
+    if (view.page > 1) nav.push({ text: 'Prev', callback_data: `ad:audit:${view.page - 1}` });
+    if (view.page < view.pages) nav.push({ text: 'Next', callback_data: `ad:audit:${view.page + 1}` });
+    keyboardRows.push(nav);
+  }
+  keyboardRows.push([{ text: 'Back', callback_data: 'ad:home' }]);
+  await send(db, {
+    chatId, text: view.text, keyboard: keyboardRows, dedupeKey, now: ctx.now,
+  });
+}
+
+async function sendExportPrompt(db, chatId, record, ctx, dedupeKey) {
+  if (record.role !== 'super_admin') {
+    await send(db, { chatId, text: 'Only the super admin can export data.', dedupeKey, now: ctx.now });
+    return;
+  }
+  await sendConfirm(
+    db, record.userId,
+    'Export members as a CSV to your private chat? It contains personal data (usernames, Telegram ids, X handles).',
+    'export_csv', record, ctx, dedupeKey,
+  );
+}
+
 async function toggleAdminPermission(db, chatId, record, ctx, targetId, permission, dedupeKey) {
   if (record.role !== 'super_admin') {
     await send(db, {
@@ -1874,6 +2015,54 @@ async function adminManagementCommand(db, message, args, ctx, gate) {
   }
   if (action === 'usage') {
     await sendUsage(db, chatId, record, ctx, dedupe(':usage'));
+    return;
+  }
+  if (action === 'checks') {
+    await sendChecks(db, chatId, record, ctx, dedupe(':checks'));
+    return;
+  }
+  if (action === 'failed') {
+    await sendFailedOutbox(db, chatId, record, ctx, dedupe(':failed'));
+    return;
+  }
+  if (action === 'retry') {
+    if (!hasPermission(record, 'data')) {
+      await send(db, { chatId, text: 'You do not have the data permission.', dedupeKey: dedupe(':denied'), now: ctx.now });
+      return;
+    }
+    let result;
+    try {
+      result = await ctx.retryFailed({ limit: 5 });
+    } catch {
+      result = { tried: 0, succeeded: 0, failed: 0 };
+    }
+    await send(db, {
+      chatId,
+      text: `Retry: ${result.tried} tried, ${result.succeeded} recovered, ${result.failed} still failing.`,
+      keyboard: [[{ text: 'Back', callback_data: 'ad:failed' }]],
+      dedupeKey: dedupe(':retry'),
+      now: ctx.now,
+    });
+    return;
+  }
+  if (action === 'impact') {
+    await sendImpact(db, chatId, record, ctx, Number(args[1]) || 1, dedupe(':impact'));
+    return;
+  }
+  if (action === 'export') {
+    await sendExportPrompt(db, chatId, record, ctx, dedupe(':export'));
+    return;
+  }
+  if (action === 'audit') {
+    await sendAudit(db, chatId, record, ctx, Number(args[1]) || 1, dedupe(':audit'));
+    return;
+  }
+  if (action === 'deleted') {
+    if (!hasPermission(record, 'data')) {
+      await send(db, { chatId, text: 'You do not have the data permission.', dedupeKey: dedupe(':denied'), now: ctx.now });
+      return;
+    }
+    await adminCheckDeleted(db, { chat: { id: chatId }, message_id: message.message_id }, [], ctx);
     return;
   }
   if (action === 'admins' || action === 'list') {
@@ -2045,6 +2234,17 @@ async function applyAdminConfirm(db, record, action, ctx, chatId, dedupeKey) {
     });
     return `${key} = ${value}.`;
   }
+  if (action === 'export_csv') {
+    if (record.role !== 'super_admin') return 'Only the super admin can export data.';
+    await enqueueOutbox(db, {
+      method: 'export_csv',
+      params: { chat_id: record.userId },
+      dedupeKey: `export_csv:${record.userId}:${ctx.now}`,
+      sendAfter: ctx.now,
+      now: ctx.now,
+    });
+    return 'Export queued to your private chat. The file contains personal data; keep it private.';
+  }
   if (action.startsWith('remove_admin:')) {
     if (record.role !== 'super_admin') return 'Only the super admin can remove admins.';
     const targetId = Number(action.split(':')[1]);
@@ -2179,7 +2379,7 @@ async function handleAdminCallback(db, callback, parts, ctx, gate) {
     }
     const result = await applyAdminConfirm(db, record, taken.action, ctx, chatId, dedupe('yes'));
     await send(db, {
-      chatId,
+      chatId: taken.action === 'export_csv' ? record.userId : chatId,
       text: escapeHtml(result),
       keyboard: [[{ text: 'Admin management', callback_data: 'ad:home' }]],
       dedupeKey: dedupe('yes:result'),
@@ -2190,6 +2390,63 @@ async function handleAdminCallback(db, callback, parts, ctx, gate) {
   }
   if (section === 'no') {
     await answer('Cancelled.');
+    return;
+  }
+  if (section === 'checks') {
+    await sendChecks(db, chatId, record, ctx, dedupe('checks'));
+    await answer(undefined);
+    return;
+  }
+  if (section === 'failed') {
+    await sendFailedOutbox(db, chatId, record, ctx, dedupe('failed'));
+    await answer(undefined);
+    return;
+  }
+  if (section === 'retry') {
+    if (!hasPermission(record, 'data')) {
+      await answer('Not allowed.');
+      return;
+    }
+    let result;
+    try {
+      result = await ctx.retryFailed({ limit: 5 });
+    } catch {
+      result = { tried: 0, succeeded: 0, failed: 0 };
+    }
+    await send(db, {
+      chatId,
+      text: `Retry: ${result.tried} tried, ${result.succeeded} recovered, ${result.failed} still failing.`,
+      keyboard: [[{ text: 'Back', callback_data: 'ad:failed' }]],
+      dedupeKey: dedupe('retry'),
+      now: ctx.now,
+    });
+    await answer('Retry finished.');
+    return;
+  }
+  if (section === 'impact') {
+    await sendImpact(db, chatId, record, ctx, Number(a) || 1, dedupe(`impact:${a}`));
+    await answer(undefined);
+    return;
+  }
+  if (section === 'export') {
+    await sendExportPrompt(db, chatId, record, ctx, dedupe('export'));
+    await answer(undefined);
+    return;
+  }
+  if (section === 'audit') {
+    await sendAudit(db, chatId, record, ctx, Number(a) || 1, dedupe(`audit:${a}`));
+    await answer(undefined);
+    return;
+  }
+  if (section === 'deleted') {
+    if (!hasPermission(record, 'data')) {
+      await answer('Not allowed.');
+      return;
+    }
+    await adminCheckDeleted(db, {
+      chat: { id: chatId }, message_id: callback.message?.message_id ?? 0,
+    }, [], ctx);
+    await answer('Checked.');
     return;
   }
   if (section === 'logs') {

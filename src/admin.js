@@ -696,6 +696,149 @@ export async function activitySummary(db, {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Data checks, failed updates/outbox and the audit viewer.
+// ---------------------------------------------------------------------------
+
+export async function dataChecks(db) {
+  const count = async (sql, params = []) => {
+    try {
+      const row = await db.get(sql, params);
+      return Number(row?.n ?? 0);
+    } catch {
+      return null;
+    }
+  };
+  const blankX = await count(
+    "SELECT COUNT(*) AS n FROM members WHERE x_username IS NULL OR TRIM(x_username) = ''",
+  );
+  const noTelegram = await count(
+    'SELECT COUNT(*) AS n FROM members WHERE user_id IS NULL',
+  );
+  const noUsername = await count(
+    "SELECT COUNT(*) AS n FROM members WHERE username IS NULL OR TRIM(username) = ''",
+  );
+  const orphanReplies = await count(
+    `SELECT COUNT(*) AS n FROM replies r
+     WHERE NOT EXISTS (
+       SELECT 1 FROM tasks t WHERE t.chat_id = r.chat_id AND t.message_id = r.reply_to_message_id
+     )`,
+  );
+  const orphanReplyLinks = await count(
+    `SELECT COUNT(*) AS n FROM links l
+     WHERE l.origin = 'reply' AND NOT EXISTS (
+       SELECT 1 FROM replies r WHERE r.chat_id = l.chat_id AND r.message_id = l.message_id
+     )`,
+  );
+  const orphanTaskLinks = await count(
+    `SELECT COUNT(*) AS n FROM links l
+     WHERE l.origin = 'task' AND NOT EXISTS (
+       SELECT 1 FROM tasks t WHERE t.chat_id = l.chat_id AND t.message_id = l.message_id
+     )`,
+  );
+  if ([blankX, noTelegram, noUsername, orphanReplies, orphanReplyLinks, orphanTaskLinks]
+    .some((value) => value === null)) {
+    return { ok: false, text: SCHEMA_PENDING };
+  }
+  let samples = [];
+  try {
+    samples = await db.all(
+      `SELECT username, user_id, x_username FROM members
+       WHERE user_id IS NULL OR username IS NULL OR TRIM(username) = ''
+          OR x_username IS NULL OR TRIM(x_username) = ''
+       ORDER BY id LIMIT 5`,
+    );
+  } catch {
+    samples = [];
+  }
+  const lines = [
+    '<b>Data checks</b>',
+    `<pre>Blank X handles: ${blankX}
+Members with no Telegram id: ${noTelegram}
+Members with no username: ${noUsername}
+Orphaned replies: ${orphanReplies}
+Orphaned reply links: ${orphanReplyLinks}
+Orphaned task links: ${orphanTaskLinks}</pre>`,
+  ];
+  if (samples.length > 0) {
+    lines.push(`<pre>${escapeText(samples.map((row) => `${row.username ?? '(no username)'} · id ${row.user_id ?? 'none'} · X ${row.x_username ?? 'blank'}`).join('\n'))}</pre>`);
+  }
+  lines.push('Nothing was changed. Old orphan replies are purged by the daily job.');
+  return {
+    ok: blankX + noTelegram + noUsername + orphanReplies + orphanReplyLinks + orphanTaskLinks === 0,
+    text: lines.join('\n'),
+    counts: {
+      blankX, noTelegram, noUsername, orphanReplies, orphanReplyLinks, orphanTaskLinks,
+    },
+  };
+}
+
+export async function failedOutboxView(db) {
+  try {
+    const failed = await db.get(
+      'SELECT COUNT(*) AS n FROM failed_updates WHERE resolved_at IS NULL',
+    );
+    const outbox = await db.get(
+      'SELECT COUNT(*) AS n FROM outbox WHERE sent_at IS NULL',
+    );
+    const failedRows = await db.all(
+      `SELECT id, received_at, last_error FROM failed_updates
+       WHERE resolved_at IS NULL ORDER BY id LIMIT 5`,
+    );
+    const outboxRows = await db.all(
+      `SELECT id, method, attempts, last_error, send_after FROM outbox
+       WHERE sent_at IS NULL ORDER BY id LIMIT 5`,
+    );
+    const lines = [
+      '<b>Failed updates and outbox</b>',
+      `<pre>Open failed updates: ${Number(failed?.n ?? 0)}
+Unsent outbox: ${Number(outbox?.n ?? 0)}</pre>`,
+    ];
+    if (failedRows.length > 0) {
+      lines.push(`<pre>${escapeText(failedRows.map((row) => `failed ${row.id} ${logTime(row.received_at)} ${row.last_error ?? ''}`).join('\n'))}</pre>`);
+    }
+    if (outboxRows.length > 0) {
+      lines.push(`<pre>${escapeText(outboxRows.map((row) => `outbox ${row.id} ${row.method} attempts ${row.attempts} ${row.last_error ?? ''}`).join('\n'))}</pre>`);
+    }
+    lines.push('The outbox retries on the next cron run. Retry failed updates with the button below.');
+    return { ok: true, text: lines.join('\n') };
+  } catch {
+    return { ok: false, text: SCHEMA_PENDING };
+  }
+}
+
+export async function auditView(db, { page = 1, pageSize = 10 } = {}) {
+  const size = Math.max(1, Math.min(12, Number(pageSize) || 10));
+  try {
+    const count = await db.get('SELECT COUNT(*) AS n FROM audit_log');
+    const total = Number(count?.n ?? 0);
+    const pages = Math.max(1, Math.ceil(total / size));
+    const current = Math.min(Math.max(1, Number(page) || 1), pages);
+    const rows = await db.all(
+      `SELECT at, actor_user_id, action, target_type, target_id, reason
+       FROM audit_log ORDER BY id DESC LIMIT ? OFFSET ?`,
+      [size, (current - 1) * size],
+    );
+    const lines = ['<b>Audit log</b>'];
+    if (rows.length === 0) {
+      lines.push('No entries.');
+    } else {
+      const table = rows.map((row) => [
+        logTime(row.at),
+        `actor ${row.actor_user_id}`,
+        row.action,
+        `${row.target_type}:${row.target_id}`,
+        row.reason ?? '',
+      ].join(' · '));
+      lines.push(`<pre>${escapeText(table.join('\n'))}</pre>`);
+    }
+    lines.push(`Page ${current}/${pages} · ${total} entries`);
+    return { ok: true, page: current, pages, total, text: lines.join('\n') };
+  } catch {
+    return { ok: false, page: 1, pages: 1, total: 0, text: SCHEMA_PENDING };
+  }
+}
+
 /** Bounded prune: at most `limit` rows per daily job, never an unbounded delete. */
 export async function pruneActivity(db, { now, days = 30, limit = 200 } = {}) {
   const cutoff = Number(now ?? Math.floor(Date.now() / 1000))

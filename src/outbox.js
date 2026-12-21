@@ -145,6 +145,12 @@ export async function drainOutbox(db, {
           chatId: Number(params.chat_id),
           now,
         });
+      } else if (row.method === 'export_csv') {
+        const { sendMembersCsv } = await import('./export.js');
+        response = await sendMembersCsv(db, telegram, {
+          chatId: Number(params.chat_id),
+          now,
+        });
       } else {
         response = await telegram.call(row.method, params);
       }
