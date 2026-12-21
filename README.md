@@ -158,6 +158,11 @@ in `/settings`; every button re-checks that the clicker is an admin.
 | `dedupe_scope` | `all` | Compare against all history, or only the same UTC month |
 | `army_average` | `mean_of_members` | Mean of members with tasks, or total counted/eligible |
 | `task_own_link_counts` | `false` | Let the task's own link prove that task |
+| `trial_mode` | `false` | Label only: `TRIAL` in `/status` and the daily digest header |
+| `silent_members` | `true` | Members get no reply at all; tracking continues |
+| `silent_admins` | `false` | Admins get no reply; the super admin is never silenced |
+| `silent_everyone` | `false` | Nobody except the super admin gets a reply |
+| `log_retention_days` | `30` | Activity-log retention: 7, 14, 30, 60 or 90 days |
 
 ## Setup
 
@@ -193,14 +198,12 @@ Copy the returned `database_id` into `wrangler.toml`, replacing
 `REPLACE_WITH_YOUR_D1_DATABASE_ID`. Do not commit an account id, database id, token,
 webhook secret or admin id. The repository only has placeholders.
 
-Apply the real migrations:
-
-```bash
-npx wrangler d1 migrations apply telegram-task-tracker --remote
-```
-
-The migrations are in `migrations/`. They create the tables, indexes, the
-membership overlap triggers and the append-only audit triggers.
+The schema is applied by the owner through the agreed review route. **Never run
+`wrangler d1 migrations apply ... --remote` against the live database yourself.**
+The migrations in `migrations/` are additive and the owner applies reviewed
+migrations separately. The test suite applies every migration to in-memory SQLite,
+so `npm test` is the safe local check. Migrations 0004 and 0005 add the admin,
+activity-log, import and confirm tables.
 
 ### 3. Set the secrets
 
@@ -208,13 +211,20 @@ membership overlap triggers and the append-only audit triggers.
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
 npx wrangler secret put ADMIN_IDS
+npx wrangler secret put SUPER_ADMIN_ID
 ```
 
 - `TELEGRAM_BOT_TOKEN` — the BotFather token.
 - `TELEGRAM_WEBHOOK_SECRET` — any long random string. The Worker checks
   `X-Telegram-Bot-Api-Secret-Token` and rejects anything else.
-- `ADMIN_IDS` — comma-separated numeric Telegram user ids. These are the only people
-  who reach admin screens and buttons. `/myid` in a private chat shows an id.
+- `ADMIN_IDS` — comma-separated numeric Telegram user ids. These are bootstrap
+  admins: they keep their existing powers and are locked against removal through the
+  bot. `/myid` in a private chat shows an id.
+- `SUPER_ADMIN_ID` — the owner's numeric Telegram id. It enables Admin management
+  and is never silenced. If it is missing or invalid, Admin management is disabled
+  and admins are never silenced by accident.
+- `FORCE_REPLIES` — optional variable. Set it to `1` as a break-glass override for
+  every silence switch. Remove it when the incident is over.
 
 Secrets are never written to `wrangler.toml`, the repository or a log.
 
@@ -281,8 +291,10 @@ In a private chat with the bot, as an admin:
 - **Setters:** `/setters`, `/setters add <id>`, `/setters remove <id>`. Setters
   get the daily task summary as a private message, so each setter must press Start
   once.
-- **Admins:** `ADMIN_IDS` is a Worker secret; there is no bot command that changes
-  it.
+- **Admins:** bootstrap `ADMIN_IDS` are locked env admins. The super admin can add,
+  remove and change bot-added admins and their permission groups in Admin
+  management. The super admin and bootstrap admins cannot be removed or demoted
+  through the bot.
 - **Members:** `/members`, `/unlinked`, `/member @user`, `/remove @user [day]`,
   `/restore @user`, `/relink @user <new-id>`,
   `/editmember @user x <x-name> | army <Army> | join <day>` and
@@ -341,12 +353,42 @@ typing commands:
   **Not yet verified against real Telegram:** the two answer texts above come from Telegram's known
   behaviour. Confirm once by deleting a test task and sending `/checkdeleted`.
 
+- **Admin management** (super admin sees everything; other admins only their
+  permission groups): Sync status, Diagnostics, Switches, Silence everyone /
+  Restore replies, Admins, Audit log, Logs, Data checks, Failed & outbox, Impact,
+  Export members CSV and Import. Only the super admin can add, remove or change
+  admins, read the audit/activity logs or export data. Admin management is disabled
+  when `SUPER_ADMIN_ID` is missing or invalid.
+- **Sync status** rule: up to date means 0 failed updates, 0 unsent outbox rows, no
+  webhook error in the last hour, and the additive admin/import schema present.
+- **Switches**: `trial_mode` and `chat_messages_enabled` each ask for confirmation.
+  `trial_mode` is a label only. Panic asks once and silences everyone except the
+  super admin; Restore replies turns the member/admin switches off. A silence flip
+  also drops queued unsent direct replies and callback answers for the newly
+  silenced roles, but never group posts or admin alerts.
+- **Logs**: last entries, filters (members, admins, denied, silenced), per-user
+  first/last seen and a seven-day usage summary. Only ids, role, command/button name,
+  outcome and reason are stored, never message text.
+- **Data checks**: blank X handles, missing Telegram ids, unlinked members, orphaned
+  rows, plus a deleted-task check button. **Impact** shows Army and member
+  contributions for the current month, paginated. **Export members CSV** is
+  confirmed and sent only to the super admin's private chat; it contains personal
+  data. **Import** accepts Telegram Desktop JSON, CSV or pasted rows, shows a dry
+  run, asks for confirmation, applies in small resumable chunks, retries failed rows
+  and can be undone by import id. Files over 20 MB and imports over 500 rows are
+  refused; XLSX is not supported and needs no dependency.
+
 Every screen has a Back button. The menu only reads; it changes nothing by itself.
 Non-admins still get the normal `/start` score.
 
 | Command | What it does |
 | --- | --- |
-| `/admin`, `/help` | The command list |
+| `/admin` | Admin management menu (sync, diagnostics, switches, panic, admins, logs, data checks, impact, export, import) |
+| `/help` | The command list |
+| `/admin import` | Import JSON/CSV/pasted rows, or `/admin import undo <id>` |
+| `/admin logs [filter] [page]` | Activity log; `/admin logs user <id>` and `/admin usage` |
+| `/admin checks`, `/admin failed`, `/admin retry` | Data checks, failed/outbox list and retry |
+| `/admin impact [page]`, `/admin export`, `/admin audit [page]` | Impact, confirmed CSV export, audit viewer |
 | `/setchat <id>` | Set the supergroup id |
 | `/topics`, `/maptopic <topic> <Army>` | List or change topic mapping |
 | `/setters [add|remove] <id>` | List or change setters |
@@ -367,7 +409,7 @@ Non-admins still get the normal `/start` score.
 | `/duplicates`, `/override <reply-link> [reason]` | Duplicate list and override |
 | `/unrecognised`, `/unclassified` | Flagged task and reply lists |
 | `/settings` | Tunable settings with buttons |
-| `/status` | Last update/cron/digest/health/backup, counts, webhook, database size, group/topic/setter setup, and a final Check line (OK, or what needs attention) |
+| `/status` | Last update/cron/digest/health/backup, counts, webhook, database size, group/topic/setter setup, `TRIAL` when trial_mode is on, and a final Check line (OK, or what needs attention) |
 | `/report [range]` | One live summary of all five Armies; default this month so far |
 | `/backup` | Queue a whole-database JSON file to the admin |
 | `/retryfailed` | Replay failed updates |
@@ -434,7 +476,12 @@ The bot stores only what scoring and admin work need:
 - duplicate notices: reply and notice message ids and status;
 - members: Telegram user id, Telegram username, optional X username, created time;
 - memberships: Army, start day, end day;
-- audit log: actor id, action, target id, time, reason;
+- audit log: actor id, action, target id, time, reason, and before/after for admin
+  and settings changes; append-only;
+- activity log: timestamp, actor id/role, kind, command/button name, outcome and
+  reason, for 30 days by default (`log_retention_days`); never message text;
+- import batches and items: ids, timestamps, links, state and counts; never message
+  text;
 - failed updates: the raw update JSON, for 14 days — the only place message text is
   stored;
 - settings, the outbox, and a one-day command throttle counter (`user id`, minute,
@@ -473,7 +520,7 @@ tracking is different: it keeps history and only closes the membership row.
   Worker route and secret, then retry failed updates.
 - **D1 errors** — the free plan has daily read/write limits and a 500 MB database.
   `/status` warns at 350 MB. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
-- **Buttons do nothing** — only `ADMIN_IDS` can press admin buttons. Every press
+- **Buttons do nothing** — only admins can press admin buttons. Every press
   re-checks the clicker.
 - **A reply was edited or deleted** — edits are re-read; deletions are invisible to
   bots. Void the task manually if it was deleted.

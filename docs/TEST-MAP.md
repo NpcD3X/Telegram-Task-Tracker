@@ -23,7 +23,10 @@ the real SQL on `node:sqlite`; no database is mocked.
 | Member matching | `tests/members.test.mjs`; `tests/webhook.test.mjs`: "member linking happens..." |
 | Bot behaviour and buttons | `tests/commands.test.mjs`: member home, `/outstanding` pages, throttle, range cap, admin screens, non-admin rejection, settings, void, manual, `/task`, status including last daily jobs, backup, cron, outbox, callback sizes; `tests/report.test.mjs`: `/report` numbers match `/score`, all five Armies, no-task Army, mid-join/removal/void, month/range/day/invalid, admin-only, message length; `tests/oracle-property.test.mjs`: report numbers match the oracle on 60 scenarios |
 | Platform, webhook secret, idempotency | `tests/webhook-request.test.mjs` (secret, non-POST, duplicate updates); `tests/scaffold.test.mjs` (Node 22 SQLite, zero dependencies) |
-| Security, admin-only | `tests/commands.test.mjs`: "non-admins cannot reach admin screens or callbacks"; `tests/webhook-request.test.mjs`: "the webhook rejects a wrong or missing secret" |
+| Security, admin-only | `tests/commands.test.mjs`: "non-admins cannot reach admin screens or callbacks"; `tests/webhook-request.test.mjs`: "the webhook rejects a wrong or missing secret"; `tests/silent-gate.test.mjs`: every role × switch × private/callback/group path, break-glass, unreadable settings, missing policy, schema missing, tracking unaffected; `tests/admin-mgmt.test.mjs`: permissions, locked env admins, forged callbacks, confirm expiry/double tap, SUPER_ADMIN_ID missing |
+| Admin management and decisions | `tests/admin-mgmt.test.mjs`: sync status and older schema, diagnostics, switches, panic/restore, admin add/remove/permissions; `tests/admin-decisions.test.mjs`: trial label and silence purge (direct replies/callback answers only); `tests/admin-data.test.mjs`: data checks, failed/outbox, audit viewer, impact, CSV export |
+| Activity log | `tests/activity-log.test.mjs`: every private command/callback, silent/denied/throttled, no message text, logging failure safe, views/filters/pagination, per-user and seven-day summary, bounded prune |
+| Import pipeline | `tests/import-pipeline.test.mjs`: dry run counts and UTC assumption, dedupe, chunks, retry failed rows, undo, malformed rows, 20 MB and 500-row limits, JSON/CSV/pasted, encodings, schema missing, 100-row query budget |
 | Deleted-task check | `tests/deleted-check.test.mjs`: classifier keeps only a whitelisted reason, flagged vs present vs unreadable, abort on 429/401/403/chat gone/network, cap of 30, button cap, digest message unchanged plus warning with exact Void buttons, no duplicate, `DELETED_CHECK=off`, Void button audits, `/checkdeleted` admin-only |
 | Manual tasks, daily summary, table layout | `tests/manual-tasks.test.mjs`: link parsing, `/addtasks` (records, skips existing, failure reasons, per-message limit, admin only), the 18:00 UTC summary, aligned score columns, member side, no emoji in `src` |
 | No real accounts | `tests/no-real-accounts.test.mjs`: no tracked `private/` or `local-data/` files, no real X/Twitter links (made-up handles only), no member roster rows |
@@ -42,6 +45,9 @@ the real SQL on `node:sqlite`; no database is mocked.
 | `dedupe_scope` | `tests/duplicates.test.mjs`: "dedupe scope month compares only the same UTC month" |
 | `army_average` | `tests/spec-examples.test.mjs`: "Army average supports mean of members and overall" |
 | `task_own_link_counts` | `tests/duplicates.test.mjs`: "a task own link is not proof...", "a task own link removed..."; `tests/oracle-property.test.mjs` random setting combinations |
+| `trial_mode` | `tests/admin-decisions.test.mjs`: `TRIAL` in `/status` and the digest header; no behavioural change |
+| `silent_members`, `silent_admins`, `silent_everyone` | `tests/silent-gate.test.mjs`; `tests/admin-decisions.test.mjs`: queued direct replies/callback answers purged on a flip, group/admin alerts kept |
+| `log_retention_days` | `tests/activity-log.test.mjs`: bounded daily prune and old rows only |
 | Settings screen and audit | `tests/commands.test.mjs`: "the settings button...", "pressing a setting button for the current value..." |
 
 ## Worked examples
